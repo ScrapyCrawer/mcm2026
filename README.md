@@ -44,16 +44,17 @@ CPMCM_2026/
 │   └── processed/         # 清洗后的数据（由代码生成）
 ├── code/
 │   ├── 00_setup.py        # 环境检查、路径定义
-│   ├── 01_eda.py          # 数据探索性分析
-│   ├── 02_q1_model.py     # 问题一模型
-│   ├── 03_q2_model.py     # 问题二模型
-│   ├── 04_q3_model.py     # 问题三模型
-│   ├── 05_sensitivity.py  # 灵敏度分析
+│   ├── eda.py          # 数据探索性分析
+│   ├── q1_data.py          # 读表、展开80箱、节点坐标
+│   ├── q1_energy.py        # 航段几何、时间、能耗、最大安全载荷（二分）
+│   ├── q1_packing.py       # 单服务区组批（IP 或贪心）
+│   ├── q1_run.py           # 主入口：跑完全流程，写出 result/q1_xxx.xlsx
+|   |—— q1_sensitivity.py   # 返航余量灵敏度
 │   ├── utils/
 │   │   ├── helpers.py     # 公共函数（读数据、存表、日志、计时）
 │   │   └── plot_style.py  # 绘图样式（中文 + 验证过的配色）
 │   └── notebooks/
-│       └── explore.ipynb  # 临时探索用，正式代码不放这里
+│       └── q1_explore.ipynb  # 临时探索用，正式代码不放这里
 ├── results/
 │   ├── figures/           # 论文用图
 │   ├── tables/            # 论文用表
@@ -66,7 +67,6 @@ CPMCM_2026/
     ├── 华为杯格式要求.md    # 格式红线（务必先读）
     └── 往届论文/           # 优秀论文索引 + PDF
 ```
-
 ---
 
 ## 快速开始
