@@ -5,7 +5,9 @@ import numpy as np
 from scipy.io import loadmat
 from scipy.ndimage import map_coordinates
 
-DEM_PATH = Path("./data/raw/镇龙乡地理空间数据/镇龙乡及周边地理数据/数字高程模型数据（DEM）/镇龙乡及周边30米DEM.mat")
+from utils.helpers import PROJECT_ROOT
+
+DEM_PATH = PROJECT_ROOT / "data/raw/镇龙乡地理空间数据/镇龙乡及周边地理数据/数字高程模型数据（DEM）/镇龙乡及周边30米DEM.mat"
 
 _dem = None
 
@@ -46,3 +48,35 @@ def max_elev_along(lon1, lat1, lon2, lat2, n=50):
     lats = np.linspace(lat1, lat2, n)
     zs = [elev_at(lo, la) for lo, la in zip(lons, lats)]
     return float(np.nanmax(zs))
+
+
+def line_pixel_indices(lon1, lat1, lon2, lat2, n=50):
+    """返回两点连线经过的 DEM 像元索引，按经过顺序去重。"""
+    d = _load()
+    lons = np.linspace(lon1, lon2, n)
+    lats = np.linspace(lat1, lat2, n)
+    cols = np.interp(lons, d["lon"], np.arange(len(d["lon"])))
+    if d["lat"][0] > d["lat"][-1]:
+        rows = np.interp(lats, d["lat"][::-1], np.arange(len(d["lat"]))[::-1])
+    else:
+        rows = np.interp(lats, d["lat"], np.arange(len(d["lat"])))
+
+    pixels = []
+    seen = set()
+    for row, col in zip(np.rint(rows).astype(int), np.rint(cols).astype(int)):
+        row = int(np.clip(row, 0, len(d["lat"]) - 1))
+        col = int(np.clip(col, 0, len(d["lon"]) - 1))
+        pixel = (row, col)
+        if pixel not in seen:
+            seen.add(pixel)
+            pixels.append(pixel)
+    return pixels
+
+
+def line_ground_elevations(lon1, lat1, lon2, lat2, n=50):
+    """返回连线像元及其地面高程，用于净空和视线遮挡判定。"""
+    d = _load()
+    return [
+        (row, col, float(d["z"][row, col]))
+        for row, col in line_pixel_indices(lon1, lat1, lon2, lat2, n=n)
+    ]

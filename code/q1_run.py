@@ -2,12 +2,13 @@
 """问题一主流程：最大安全载荷表 + 组批 + 导出"""
 from pathlib import Path
 import pandas as pd
+from utils.helpers import TABLES
 from q1_data import load_nodes, load_uav_types, expand_boxes
 from q1_energy import segment_geometry, max_safe_payload
 from q1_packing import pack_service
 
-OUT_DIR = Path("result")
-OUT_DIR.mkdir(exist_ok=True)
+OUT_DIR = TABLES
+OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 def main(delta=None):
     o01, services = load_nodes()
@@ -36,13 +37,20 @@ def main(delta=None):
     print(df_m.head(10))
 
     # ----- 2. 各服务区组批 -----
-    type_order = ["C", "B", "A"]  # 先重载
     all_sorties = []
+    solver_rows = []
     for s in services:
         sb = [b for b in boxes if b["service_id"] == s["id"]]
         if not sb:
             continue
-        sorties = pack_service(sb, uav_types, type_order, geoms[s["id"]], delta=delta)
+        sorties, solver_metadata = pack_service(
+            sb,
+            uav_types,
+            geom=geoms[s["id"]],
+            delta=delta,
+            return_metadata=True,
+        )
+        solver_rows.append(solver_metadata)
         all_sorties.extend(sorties)
 
     # 编号并导出模板格式
@@ -61,11 +69,52 @@ def main(delta=None):
         })
     df_s = pd.DataFrame(out_rows)
     df_s.to_excel(OUT_DIR / "q1_sorties.xlsx", index=False)
+    df_m.to_csv(OUT_DIR / "q1_max_safe_payload.csv", index=False, encoding="utf-8-sig")
+    df_s.to_csv(OUT_DIR / "q1_sorties.csv", index=False, encoding="utf-8-sig")
+
+    assigned_ids = df_s["货箱编号列表"].str.split(",").explode()
+    source_ids = {box["box_id"] for box in boxes}
+    assigned_set = set(assigned_ids)
+    constraint_rows = [{
+        "检查项": "需求货箱总数",
+        "数值": len(source_ids),
+        "是否通过": len(source_ids) == len(boxes),
+    }, {
+        "检查项": "已分配货箱数",
+        "数值": len(assigned_ids),
+        "是否通过": len(assigned_ids) == len(source_ids),
+    }, {
+        "检查项": "唯一货箱数",
+        "数值": assigned_ids.nunique(),
+        "是否通过": assigned_ids.nunique() == len(source_ids),
+    }, {
+        "检查项": "重复货箱数",
+        "数值": int(assigned_ids.duplicated().sum()),
+        "是否通过": assigned_ids.duplicated().sum() == 0,
+    }, {
+        "检查项": "未分配货箱数",
+        "数值": len(source_ids - assigned_set),
+        "是否通过": len(source_ids - assigned_set) == 0,
+    }, {
+        "检查项": "最低返航SOC（%）",
+        "数值": float(df_s["返航SOC（%）"].min()),
+        "是否通过": bool((
+            df_s["返航SOC（%）"]
+            >= (min(uav["soc_min"] for uav in uav_types.values()) if delta is None else delta) * 100
+            - 1e-6
+        ).all()),
+    }]
+    pd.DataFrame(constraint_rows).to_csv(
+        OUT_DIR / "q1_constraint_check.csv", index=False, encoding="utf-8-sig"
+    )
+    pd.DataFrame(solver_rows).to_csv(
+        OUT_DIR / "q1_solver_summary.csv", index=False, encoding="utf-8-sig"
+    )
 
     print(f"总架次: {len(df_s)}")
     print(f"总能耗 kWh: {df_s['架次能耗（kWh）'].sum():.3f}")
     print(f"总时间 s: {df_s['往返时间（s）'].sum():.1f}")
-    print("已写入 result/q1_max_safe_payload.xlsx 与 result/q1_sorties.xlsx")
+    print("结果已统一写入 results/tables/")
     return df_m, df_s
 
 
