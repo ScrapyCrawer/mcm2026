@@ -1,0 +1,299 @@
+{
+  "type": "FeatureCollection",
+  "name": "CPMCM_问题一",
+  "crs": {
+    "type": "name",
+    "properties": {
+      "name": "EPSG:4326"
+    }
+  },
+  "features": [
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.2308517,
+          23.0085095,
+          127.7
+        ]
+      },
+      "properties": {
+        "id": "O01",
+        "name": "凤丹村无人机调度中心",
+        "node_type": "调度中心",
+        "alt_m": 127.7
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.2432319,
+          23.0335927,
+          154.0
+        ]
+      },
+      "properties": {
+        "id": "S001",
+        "name": "平旺、那龙、镇龙乡",
+        "node_type": "服务区",
+        "alt_m": 154.0,
+        "population": 2100
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.2585519,
+          23.0703271,
+          189.5
+        ]
+      },
+      "properties": {
+        "id": "S002",
+        "name": "上良",
+        "node_type": "服务区",
+        "alt_m": 189.5,
+        "population": 330
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.1688578,
+          23.0402714,
+          308.5
+        ]
+      },
+      "properties": {
+        "id": "S003",
+        "name": "六造、那旭、都长",
+        "node_type": "服务区",
+        "alt_m": 308.5,
+        "population": 275
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.2381714,
+          23.0778414,
+          198.3
+        ]
+      },
+      "properties": {
+        "id": "S004",
+        "name": "大站",
+        "node_type": "服务区",
+        "alt_m": 198.3,
+        "population": 188
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.2283003,
+          23.0561338,
+          165.0
+        ]
+      },
+      "properties": {
+        "id": "S005",
+        "name": "上良、古律、那麓",
+        "node_type": "服务区",
+        "alt_m": 165.0,
+        "population": 126
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.1997836,
+          23.007714,
+          284.8
+        ]
+      },
+      "properties": {
+        "id": "S006",
+        "name": "六昌、木路",
+        "node_type": "服务区",
+        "alt_m": 284.8,
+        "population": 121
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.1928191,
+          23.0294186,
+          318.5
+        ]
+      },
+      "properties": {
+        "id": "S007",
+        "name": "佛子、那桑、银坑",
+        "node_type": "服务区",
+        "alt_m": 318.5,
+        "population": 76
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.2127472,
+          23.0795113,
+          240.9
+        ]
+      },
+      "properties": {
+        "id": "S008",
+        "name": "古麻、大站",
+        "node_type": "服务区",
+        "alt_m": 240.9,
+        "population": 55
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.2541424,
+          23.0552989,
+          200.0
+        ]
+      },
+      "properties": {
+        "id": "S009",
+        "name": "那龙",
+        "node_type": "服务区",
+        "alt_m": 200.0,
+        "population": 45
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.2760168,
+          23.0194009,
+          321.6
+        ]
+      },
+      "properties": {
+        "id": "S010",
+        "name": "镇龙乡",
+        "node_type": "服务区",
+        "alt_m": 321.6,
+        "population": 31
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.2203356,
+          23.0319231,
+          182.1
+        ]
+      },
+      "properties": {
+        "id": "S011",
+        "name": "那从",
+        "node_type": "服务区",
+        "alt_m": 182.1,
+        "population": 30
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.2831357,
+          23.054464,
+          249.8
+        ]
+      },
+      "properties": {
+        "id": "S012",
+        "name": "镇龙乡",
+        "node_type": "服务区",
+        "alt_m": 249.8,
+        "population": 16
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.2713839,
+          23.0310882,
+          321.7
+        ]
+      },
+      "properties": {
+        "id": "S013",
+        "name": "镇龙乡",
+        "node_type": "服务区",
+        "alt_m": 321.7,
+        "population": 14
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.2835966,
+          23.0052097,
+          321.0
+        ]
+      },
+      "properties": {
+        "id": "S014",
+        "name": "镇龙乡",
+        "node_type": "服务区",
+        "alt_m": 321.0,
+        "population": 12
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          109.1923786,
+          23.0494548,
+          444.5
+        ]
+      },
+      "properties": {
+        "id": "S015",
+        "name": "六造、那托、那旭",
+        "node_type": "服务区",
+        "alt_m": 444.5,
+        "population": 3
+      }
+    }
+  ]
+}

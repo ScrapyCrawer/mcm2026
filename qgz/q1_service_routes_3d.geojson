@@ -1,0 +1,402 @@
+{
+  "type": "FeatureCollection",
+  "name": "CPMCM_问题一",
+  "crs": {
+    "type": "name",
+    "properties": {
+      "name": "EPSG:4326"
+    }
+  },
+  "features": [
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.2432319,
+            23.0335927,
+            272.913243237095
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S001",
+        "distance_m": 3063.41,
+        "cruise_alt_m": 272.91,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 80.0
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.2585519,
+            23.0703271,
+            303.11210886246255
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S002",
+        "distance_m": 7435.27,
+        "cruise_alt_m": 303.11,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 68.59
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.1688578,
+            23.0402714,
+            540.8925364058075
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S003",
+        "distance_m": 7261.07,
+        "cruise_alt_m": 540.89,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 68.48
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.2381714,
+            23.0778414,
+            376.6316661324336
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S004",
+        "distance_m": 7745.65,
+        "cruise_alt_m": 376.63,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 63.52
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.2283003,
+            23.0561338,
+            316.8685295809761
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S005",
+        "distance_m": 5302.01,
+        "cruise_alt_m": 316.87,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 80.0
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.1997836,
+            23.007714,
+            364.1894060421102
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S006",
+        "distance_m": 3181.03,
+        "cruise_alt_m": 364.19,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 80.0
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.1928191,
+            23.0294186,
+            499.9946496276065
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S007",
+        "distance_m": 4533.82,
+        "cruise_alt_m": 499.99,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 80.0
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.2127472,
+            23.0795113,
+            367.03464353287876
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S008",
+        "distance_m": 8109.46,
+        "cruise_alt_m": 367.03,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 28.68,
+        "safe_payload_C_kg": 58.52
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.2541424,
+            23.0552989,
+            292.0755224462523
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S009",
+        "distance_m": 5722.67,
+        "cruise_alt_m": 292.08,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 80.0
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.2760168,
+            23.0194009,
+            432.1178704661184
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S010",
+        "distance_m": 4778.43,
+        "cruise_alt_m": 432.12,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 80.0
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.2203356,
+            23.0319231,
+            293.92770493068804
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S011",
+        "distance_m": 2817.15,
+        "cruise_alt_m": 293.93,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 80.0
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.2831357,
+            23.054464,
+            405.5756960646497
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S012",
+        "distance_m": 7398.44,
+        "cruise_alt_m": 405.58,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 68.09
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.2713839,
+            23.0310882,
+            395.31539815892717
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S013",
+        "distance_m": 4848.7,
+        "cruise_alt_m": 395.32,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 80.0
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.2835966,
+            23.0052097,
+            574.8245662367267
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S014",
+        "distance_m": 5410.91,
+        "cruise_alt_m": 574.82,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 80.0
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            109.2308517,
+            23.0085095,
+            127.7
+          ],
+          [
+            109.1923786,
+            23.0494548,
+            564.9730559674883
+          ]
+        ]
+      },
+      "properties": {
+        "service_id": "S015",
+        "distance_m": 6019.11,
+        "cruise_alt_m": 564.97,
+        "safe_payload_A_kg": 25.0,
+        "safe_payload_B_kg": 30.0,
+        "safe_payload_C_kg": 80.0
+      }
+    }
+  ]
+}
