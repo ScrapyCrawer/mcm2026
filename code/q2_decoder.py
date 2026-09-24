@@ -25,8 +25,13 @@ def decode_schedule(
     plans: list[dict[str, Any]],
     data: dict[str, Any],
     start_time: float = 0.0,
+    earliest_start: dict[int, float] | None = None,
 ) -> dict[str, Any]:
-    """用 Least-Slack-First 解码架次，并分配无人机与共享电池。"""
+    """用 Least-Slack-First 解码架次，并分配无人机与共享电池。
+
+    ``earliest_start`` 按 plan 下标给出该架次的最早开始时刻，用于问题三的「运输滞后」：
+    中继来不及到位时，把对应运输架次整体推迟后重试。默认 None，行为与原实现逐位一致。
+    """
     vehicles = deepcopy(data["resources"]["vehicles"])
     batteries = _initial_batteries(data["resources"])
     vehicle_states = {
@@ -99,6 +104,8 @@ def decode_schedule(
             continue
 
         sortie_start = max(vehicle["available_at"], battery.available_at)
+        if earliest_start:
+            sortie_start = max(sortie_start, earliest_start.get(plan_index, 0.0))
         try:
             evaluation = evaluate_sortie(
                 route=plan["route"],
