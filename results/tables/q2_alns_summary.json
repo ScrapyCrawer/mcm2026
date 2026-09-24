@@ -1,0 +1,9 @@
+{
+  "objective": 9.134227094185277,
+  "timeliness_s": 678.2310935012424,
+  "makespan_s": 12746.014619576981,
+  "energy_kwh": 96.04671853463145,
+  "sorties": 38,
+  "feasible": true,
+  "infeasibilities": []
+}
