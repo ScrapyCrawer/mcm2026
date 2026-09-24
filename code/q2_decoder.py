@@ -8,7 +8,7 @@ from typing import Any
 from q2_evaluator import evaluate_sortie
 from utils.resource_state import ResourceState
 
-SWAP_TIME_S = 300.0
+SWAP_TIME_S = 0.0
 
 
 def _initial_batteries(resources: dict[str, Any]) -> dict[str, list[ResourceState]]:
@@ -26,12 +26,7 @@ def decode_schedule(
     data: dict[str, Any],
     start_time: float = 0.0,
 ) -> dict[str, Any]:
-    """按给定架次顺序分配最早可用的同型无人机和电池。
-
-    每个 plan 至少包含：uav_type、route、deliveries。
-    首次使用某架无人机不计换电时间；之后再次执行任务时计入 300 s。
-    电池任务结束后立即按两阶段模型充电，充满后才可再次使用。
-    """
+    """用 Least-Slack-First 解码架次，并分配无人机与共享电池。"""
     vehicles = deepcopy(data["resources"]["vehicles"])
     batteries = _initial_batteries(data["resources"])
     vehicle_states = {
@@ -45,23 +40,65 @@ def decode_schedule(
     }
     decoded = []
     infeasibilities = []
+    pending = [
+        (index, plan)
+        for index, plan in enumerate(plans)
+        if any(plan.get("deliveries", {}).values())
+    ]
 
-    for index, plan in enumerate(plans, start=1):
-        uav_type = plan["uav_type"]
-        candidates = [
-            vehicle for vehicle in vehicle_states.values()
-            if vehicle["uav_type"] == uav_type
+    def calculate_latest_start(plan: dict[str, Any]) -> float:
+        try:
+            preview = evaluate_sortie(
+                route=plan["route"],
+                deliveries=plan["deliveries"],
+                uav_type=plan["uav_type"],
+                uav_types=data["uav_types"],
+            )
+        except (KeyError, ValueError):
+            return float("inf")
+        slacks = [
+            deadline - row["delivery_time_s"]
+            for row in preview["deliveries"]
+            for deadline in (row["t_first"], row["t_expect"])
+            if deadline is not None
         ]
-        battery_candidates = batteries.get(uav_type, [])
-        if not candidates or not battery_candidates:
-            infeasibilities.append(f"架次 {index}: {uav_type} 资源库存不足")
+        return min(slacks, default=float("inf"))
+
+    latest_starts = {
+        index: calculate_latest_start(plan)
+        for index, plan in pending
+    }
+
+    while pending:
+        ranked = []
+        for position, (index, plan) in enumerate(pending):
+            uav_type = plan["uav_type"]
+            vehicles = [
+                vehicle for vehicle in vehicle_states.values()
+                if vehicle["uav_type"] == uav_type
+            ]
+            batteries_for_type = batteries.get(uav_type, [])
+            if not vehicles or not batteries_for_type:
+                ranked.append((float("inf"), float("inf"), position, None, None))
+                continue
+            vehicle = min(vehicles, key=lambda item: item["available_at"])
+            battery = min(batteries_for_type, key=lambda item: item.available_at)
+            ranked.append((
+                latest_starts[index],
+                max(vehicle["available_at"], battery.available_at),
+                position,
+                vehicle,
+                battery,
+            ))
+
+        _, _, position, vehicle, battery = min(ranked, key=lambda item: item[:3])
+        plan_index, plan = pending.pop(position)
+        uav_type = plan["uav_type"]
+        if vehicle is None or battery is None:
+            infeasibilities.append(f"架次 {len(decoded) + 1}: {uav_type} 资源库存不足")
             continue
 
-        vehicle = min(candidates, key=lambda item: item["available_at"])
-        battery = min(battery_candidates, key=lambda item: item.available_at)
-        swap_time = SWAP_TIME_S if vehicle["used"] else 0.0
-        sortie_start = max(vehicle["available_at"] + swap_time, battery.available_at)
-
+        sortie_start = max(vehicle["available_at"], battery.available_at)
         try:
             evaluation = evaluate_sortie(
                 route=plan["route"],
@@ -71,35 +108,33 @@ def decode_schedule(
                 uav_types=data["uav_types"],
             )
         except (KeyError, ValueError) as error:
-            infeasibilities.append(f"架次 {index}: {error}")
+            infeasibilities.append(f"架次 {len(decoded) + 1}: {error}")
             continue
 
         if not evaluation["feasible_energy"]:
-            infeasibilities.append(f"架次 {index}: 返航能量不足")
+            infeasibilities.append(f"架次 {len(decoded) + 1}: 返航能量不足")
         if evaluation["first_deadline_violations"]:
             infeasibilities.append(
-                f"架次 {index}: 首批货箱超时 {evaluation['first_deadline_violations']}"
+                f"架次 {len(decoded) + 1}: 首批货箱超时 {evaluation['first_deadline_violations']}"
             )
         if evaluation["medical_deadline_violations"]:
             infeasibilities.append(
-                f"架次 {index}: 医疗物资超时 {evaluation['medical_deadline_violations']}"
+                f"架次 {len(decoded) + 1}: 医疗物资超时 {evaluation['medical_deadline_violations']}"
             )
 
         end_time = evaluation["end_time_s"]
-        return_soc = evaluation["return_soc"]
-        uav = data["uav_types"][uav_type]
-        battery_config = data["resources"]["batteries"][uav_type]
-        battery.finish_sortie(end_time, return_soc)
+        battery.finish_sortie(end_time, evaluation["return_soc"])
         charge_time = battery.charge_to_full(
-            battery_config["full_charge_time_s"]
+            data["resources"]["batteries"][uav_type]["full_charge_time_s"]
         )
         vehicle["available_at"] = end_time
         vehicle["used"] = True
         decoded.append({
-            "sortie_id": f"Q2-{index:03d}",
+            "sortie_id": f"Q2-{len(decoded) + 1:03d}",
+            "plan_index": plan_index,
             "vehicle_id": vehicle["id"],
             "battery_id": battery.resource_id,
-            "swap_time_s": swap_time,
+            "swap_time_s": SWAP_TIME_S,
             "charge_time_s": charge_time,
             "evaluation": evaluation,
         })

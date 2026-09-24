@@ -1,9 +1,15 @@
 {
-  "objective": 9.134227094185277,
-  "timeliness_s": 678.2310935012424,
-  "makespan_s": 12746.014619576981,
-  "energy_kwh": 96.04671853463145,
-  "sorties": 38,
+  "objective": 6.054085323877899,
+  "timeliness_s": 24.738703426184056,
+  "makespan_s": 8843.006355333604,
+  "energy_kwh": 73.6588446083173,
+  "sorties": 24,
+  "multi_stop_sorties": 4,
+  "delivered_boxes": 80,
+  "unique_boxes": 80,
+  "empty_sorties_filtered": true,
+  "alns_iterations": 2000,
+  "refinement_iterations": 1000,
   "feasible": true,
   "infeasibilities": []
 }

@@ -25,10 +25,24 @@ def _node_operation_height(node: dict[str, Any]) -> float:
     return float(node["alt"] if node["id"] == "O01" else node["alt"] + 30.0)
 
 
+_GEOMETRY_CACHE: dict[tuple[float, float, float, float, int], dict[str, float]] = {}
+
+
 def segment_geometry_between(
     origin: dict[str, Any], destination: dict[str, Any], n_sample: int = 50
 ) -> dict[str, float]:
-    """计算任意两个节点之间的直线航段几何量。"""
+    """计算任意两个节点之间的直线航段几何量。
+
+    几何量只取决于两端点坐标与 DEM 采样数，与载荷、机型无关；而沿线 DEM 采样
+    占本函数绝大部分耗时，故按「起讫坐标 + 采样数」缓存。返回副本，调用方修改
+    不会污染缓存。
+    """
+    cache_key = (
+        origin["lon"], origin["lat"], destination["lon"], destination["lat"], n_sample,
+    )
+    cached = _GEOMETRY_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
     distance = haversine_m(
         origin["lon"], origin["lat"], destination["lon"], destination["lat"]
     )
@@ -40,12 +54,14 @@ def segment_geometry_between(
     cruise_alt = max_ground + 50.0
     origin_height = _node_operation_height(origin)
     destination_height = _node_operation_height(destination)
-    return {
+    result = {
         "distance_m": distance,
         "cruise_alt_m": cruise_alt,
         "climb_m": max(0.0, cruise_alt - origin_height),
         "descent_m": max(0.0, cruise_alt - destination_height),
     }
+    _GEOMETRY_CACHE[cache_key] = result
+    return dict(result)
 
 
 def _ordered_boxes(boxes: list[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -13,7 +13,6 @@ from typing import Any
 import pandas as pd
 
 CODE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = CODE_DIR.parent
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
@@ -21,35 +20,72 @@ from q2_data import load_problem_data
 from q2_decoder import decode_schedule
 from q2_evaluator import evaluate_sortie
 from utils.flight_physics import haversine_m
+from utils.helpers import PROJECT_ROOT, TABLES
 
-RESULT_DIR = PROJECT_ROOT / "results" / "tables"
+RESULT_DIR = TABLES
 RESULT_DIR.mkdir(parents=True, exist_ok=True)
 
 WEIGHTS = {"timeliness": 3.0, "makespan": 1.5, "energy": 1.0, "sorties": 0.5}
 
 
 def initial_solution(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """读取问题一可行组批作为问题二搜索的初始解。"""
+    """构造问题一风格的单点往返朴素初始解：每个服务区一趟，只保证可行。
+
+    不读取问题一的组批结果，仅按各服务区货箱总量选取能一次承运的最小机型；
+    任一机型都装不下时用 C 型按载荷分批。时限是否满足交由后续修复与搜索处理。
+    """
+    by_service: dict[str, list[dict[str, Any]]] = {}
+    for box in data["boxes"]:
+        by_service.setdefault(box["service_id"], []).append(box)
+
     origin = data["origin"]
     service_map = data["service_map"]
-    box_map = {box["box_id"]: box for box in data["boxes"]}
-    seed_path = RESULT_DIR / "q1_sorties.xlsx"
-    if not seed_path.exists():
-        raise FileNotFoundError(
-            "缺少问题一组批结果，请先运行 code/q1_run.py 生成 q1_sorties.xlsx"
-        )
-    seed = pd.read_excel(seed_path)
-    plans = []
-    for _, row in seed.iterrows():
-        service_id = str(row["服务区编号"])
-        box_ids = str(row["货箱编号列表"]).split(",")
-        boxes = [box_map[box_id] for box_id in box_ids]
-        plans.append({
-            "uav_type": str(row["机型编号"]),
-            "route": [origin, service_map[service_id], origin],
-            "deliveries": {service_id: copy.deepcopy(boxes)},
-        })
-    return _prioritize_urgent_plans(plans, data)
+    plans: list[dict[str, Any]] = []
+    for service_id in sorted(by_service):
+        boxes = by_service[service_id]
+        route = [origin, service_map[service_id], origin]
+        total_mass = sum(box["mass"] for box in boxes)
+        total_volume = sum(box["volume"] for box in boxes)
+        for uav_type in ("A", "B", "C"):
+            uav = data["uav_types"][uav_type]
+            if (
+                total_mass > uav["payload_max"] + 1e-9
+                or total_volume > uav["volume_max"] + 1e-12
+            ):
+                continue
+            plan = {
+                "uav_type": uav_type,
+                "route": route,
+                "deliveries": {service_id: copy.deepcopy(boxes)},
+            }
+            if _standalone_route_is_usable(plan, data):
+                plans.append(plan)
+                break
+        else:
+            # 没有机型能一次承运：用 C 型按载荷分批装
+            pending = list(boxes)
+            while pending:
+                uav = data["uav_types"]["C"]
+                batch: list[dict[str, Any]] = []
+                mass = volume = 0.0
+                for box in sorted(pending, key=lambda item: -item["mass"]):
+                    if (
+                        mass + box["mass"] <= uav["payload_max"] + 1e-9
+                        and volume + box["volume"] <= uav["volume_max"] + 1e-12
+                    ):
+                        batch.append(box)
+                        mass += box["mass"]
+                        volume += box["volume"]
+                if not batch:
+                    batch = [pending[0]]
+                plans.append({
+                    "uav_type": "C",
+                    "route": route,
+                    "deliveries": {service_id: copy.deepcopy(batch)},
+                })
+                taken = {box["box_id"] for box in batch}
+                pending = [box for box in pending if box["box_id"] not in taken]
+    return _prioritize_urgent_plans(_strip_empty_plans(plans), data)
 
 
 def _plan_boxes(plan: dict[str, Any]) -> list[dict[str, Any]]:
@@ -112,31 +148,43 @@ def _prioritize_urgent_plans(
     )
 
 
-def _try_merge(
-    first: dict[str, Any], second: dict[str, Any], data: dict[str, Any]
-) -> dict[str, Any] | None:
-    """尝试把两个单服务区架次合并成一个 C 型多点架次。"""
-    services = _plan_service_ids(first) + _plan_service_ids(second)
-    if len(set(services)) != len(services):
-        return None
-    deliveries = copy.deepcopy(first["deliveries"])
-    for service_id, boxes in second["deliveries"].items():
-        deliveries[service_id] = copy.deepcopy(boxes)
-    boxes = [box for values in deliveries.values() for box in values]
-    uav = data["uav_types"]["C"]
-    if sum(box["mass"] for box in boxes) > uav["payload_max"]:
-        return None
-    if sum(box["volume"] for box in boxes) > uav["volume_max"]:
-        return None
-    service_map = data["service_map"]
-    route = [data["origin"]]
-    route.extend(service_map[service_id] for service_id in services)
-    route.append(data["origin"])
-    candidate = {"uav_type": "C", "route": route, "deliveries": deliveries}
-    evaluation = decode_schedule([candidate], data)
-    if not evaluation["feasible"]:
-        return None
-    return candidate
+def _strip_empty_plans(solution: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """去掉没有任何货箱的空架次。"""
+    cleaned = []
+    for plan in solution:
+        boxes = _plan_boxes(plan)
+        if not boxes:
+            continue
+        services = _plan_service_ids(plan)
+        if not services:
+            continue
+        # 清理 deliveries 中的空列表
+        plan = copy.deepcopy(plan)
+        plan["deliveries"] = {
+            sid: boxes for sid, boxes in plan["deliveries"].items() if boxes
+        }
+        if not plan["deliveries"]:
+            continue
+        services = list(plan["deliveries"].keys())
+        # 保持原 route 中仍存在的服务区顺序
+        ordered = [n["id"] for n in plan["route"][1:-1] if n["id"] in plan["deliveries"]]
+        if not ordered:
+            ordered = services
+        service_map = {n["id"]: n for n in plan["route"]}
+        # route 节点可能只有部分，用 data 外的节点时在调用处重建；这里尽量用已有节点
+        origin = plan["route"][0]
+        mid = []
+        for sid in ordered:
+            if sid in service_map:
+                mid.append(service_map[sid])
+            else:
+                # 从原 deliveries 无法取坐标时跳过（正常初始解不会发生）
+                continue
+        if not mid:
+            continue
+        plan["route"] = [origin, *mid, plan["route"][-1]]
+        cleaned.append(plan)
+    return cleaned
 
 
 def _hard_violation_count(solution: list[dict[str, Any]], data: dict[str, Any]) -> int:
@@ -167,29 +215,6 @@ def _repair_urgent_order(
                     break
             if improved:
                 break
-    return current
-
-
-def _repair_urgent_uav(
-    solution: list[dict[str, Any]], data: dict[str, Any]
-) -> list[dict[str, Any]]:
-    """尝试将存在硬时限违约的 B 型架次升级为 C 型。"""
-    current = copy.deepcopy(solution)
-    best_count = _hard_violation_count(current, data)
-    for index, plan in enumerate(current):
-        if plan["uav_type"] == "C":
-            continue
-        candidate_plan = copy.deepcopy(plan)
-        candidate_plan["uav_type"] = "C"
-        if not decode_schedule([candidate_plan], data)["feasible"]:
-            continue
-        candidate = copy.deepcopy(current)
-        candidate[index] = candidate_plan
-        candidate = _prioritize_urgent_plans(candidate, data)
-        count = _hard_violation_count(candidate, data)
-        if count < best_count:
-            current = candidate
-            best_count = count
     return current
 
 
@@ -233,16 +258,6 @@ def _remove_boxes(
     return remaining, removed
 
 
-def _route_with_service(
-    plan: dict[str, Any], service_id: str, position: int, data: dict[str, Any]
-) -> list[dict[str, Any]]:
-    services = _plan_service_ids(plan)
-    if service_id not in services:
-        services.insert(max(0, min(position, len(services))), service_id)
-    service_map = data["service_map"]
-    return [data["origin"], *[service_map[item] for item in services], data["origin"]]
-
-
 def _standalone_route_is_usable(plan: dict[str, Any], data: dict[str, Any]) -> bool:
     """只检查容量和能量，时限由完整列表调度统一判断。"""
     try:
@@ -257,110 +272,194 @@ def _standalone_route_is_usable(plan: dict[str, Any], data: dict[str, Any]) -> b
     return evaluation["feasible_energy"]
 
 
-def _urgent_repair_score(solution: list[dict[str, Any]], data: dict[str, Any]) -> tuple[int, float, float]:
-    evaluation = _evaluate_solution(solution, data)
-    decoded = evaluation["decoded"]
-    late = sum(
-        max(0.0, row["delivery_time_s"] - (row["t_first"] or row["t_expect"] or 0.0))
-        for row in decoded["deliveries"]
-        if row["box_id"] in _violation_box_ids(decoded)
-    )
-    return len(decoded["infeasibilities"]), late, evaluation["objective"]
-
-
 def _repair_urgent_boxes(
     solution: list[dict[str, Any]], data: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    """移出违约货箱，优先插入早期架次，必要时新建紧急架次。"""
+    """只移出实际违约货箱，再优先插回已有架次。"""
     current = copy.deepcopy(solution)
-    # 不只修复已经迟到的箱子，提前拆出全部首批/医疗箱，避免修复一个违约又制造下一个。
-    urgent_ids = {
-        box["box_id"] for box in data["boxes"]
-        if box["is_first"] or box["type"] == "医疗物资"
-    }
-    if not urgent_ids:
+    decoded = decode_schedule(current, data)
+    violation_ids = set(_violation_box_ids(decoded))
+    if not violation_ids:
         return current
-    reduced, removed = _remove_boxes(current, urgent_ids)
+    reduced, removed = _remove_boxes(current, violation_ids)
     if not removed:
         return current
 
-    emergency_plans: list[dict[str, Any]] = []
-    urgent_by_service: dict[str, list[dict[str, Any]]] = {}
+    candidates = [_repair_greedy_boxes(reduced, removed, data)]
+    by_service: dict[str, list[dict[str, Any]]] = {}
     for box in removed:
-        urgent_by_service.setdefault(box["service_id"], []).append(box)
-    urgent_groups = sorted(
-        urgent_by_service.values(),
-        key=lambda boxes: min(
-            box["t_first"] or box["t_expect"] or float("inf") for box in boxes
-        ),
-    )
-    for boxes in urgent_groups:
-        # 紧急货箱先独立成架次，避免塞回普通架次后再次排在时限之后。
-        candidates = []
-        for uav_type in ("A", "B", "C"):
-            candidate_plan = {
-                "uav_type": uav_type,
-                "route": [data["origin"], data["service_map"][boxes[0]["service_id"]], data["origin"]],
-                "deliveries": {boxes[0]["service_id"]: boxes},
-            }
-            if _standalone_route_is_usable(candidate_plan, data):
-                decoded = decode_schedule(emergency_plans + [candidate_plan], data)
-                delivery_times = [
-                    row["delivery_time_s"]
-                    for row in decoded["deliveries"]
-                    if row["service_id"] == boxes[0]["service_id"]
-                ]
-                deadlines = [box["t_first"] or box["t_expect"] for box in boxes]
-                late = sum(
-                    max(0.0, delivery_time - deadline)
-                    for delivery_time, deadline in zip(delivery_times, deadlines)
-                    if deadline is not None
-                )
-                candidates.append((late, max(delivery_times), candidate_plan))
-        if not candidates:
-            return current
-        emergency_plans.append(min(candidates, key=lambda item: (item[0], item[1]))[2])
-    reduced.extend(emergency_plans)
-    return _prioritize_urgent_plans(reduced, data)
-
-
-def _repair_greedy_boxes(
-    solution: list[dict[str, Any]], removed: list[dict[str, Any]], data: dict[str, Any]
-) -> list[dict[str, Any]]:
-    """按优先级将移出的货箱恢复为最小可用机型的单服务区架次。"""
-    repaired = copy.deepcopy(solution)
-    for box in sorted(
-        removed,
-        key=lambda item: (
-            -(item["priority"] or 0.0),
-            item["t_first"] or item["t_expect"] or float("inf"),
-        ),
-    ):
-        inserted = False
+        by_service.setdefault(box["service_id"], []).append(box)
+    emergency = list(reduced)
+    for service_id, boxes in by_service.items():
+        placed = False
         for uav_type in ("A", "B", "C"):
             plan = {
                 "uav_type": uav_type,
                 "route": [
                     data["origin"],
-                    data["service_map"][box["service_id"]],
+                    data["service_map"][service_id],
                     data["origin"],
                 ],
-                "deliveries": {box["service_id"]: [box]},
+                "deliveries": {service_id: copy.deepcopy(boxes)},
             }
             if _standalone_route_is_usable(plan, data):
-                repaired.append(plan)
+                emergency.append(plan)
+                placed = True
+                break
+        if not placed:
+            return current
+    candidates.append(_prioritize_urgent_plans(emergency, data))
+
+    def repair_key(candidate: list[dict[str, Any]]) -> tuple[int, float, int, float]:
+        evaluation = _evaluate_solution(candidate, data)
+        decoded = evaluation["decoded"]
+        violation_ids = set(_violation_box_ids(decoded))
+        late = sum(
+            max(0.0, row["delivery_time_s"] - (row["t_first"] or row["t_expect"] or 0.0))
+            for row in decoded["deliveries"]
+            if row["box_id"] in violation_ids
+        )
+        return (
+            len(decoded["infeasibilities"]),
+            late,
+            len(candidate),
+            evaluation["energy_kwh"],
+        )
+
+    return min(candidates, key=repair_key)
+
+
+def _try_insert_box_into_plan(
+    plan: dict[str, Any], box: dict[str, Any], data: dict[str, Any]
+) -> dict[str, Any] | None:
+    """尝试把单个货箱插入已有架次（同区优先，必要时扩展为多点）。"""
+    candidate = copy.deepcopy(plan)
+    sid = box["service_id"]
+    if sid in candidate["deliveries"]:
+        candidate["deliveries"][sid].append(copy.deepcopy(box))
+    else:
+        # 限制：单架次最多 3 个服务区，避免路线过长
+        if len(candidate["deliveries"]) >= 3:
+            return None
+        candidate["deliveries"][sid] = [copy.deepcopy(box)]
+        # 将新服务区插到 route 中（放在返回 O01 之前）
+        service_node = data["service_map"][sid]
+        candidate["route"] = (
+            candidate["route"][:-1] + [service_node] + candidate["route"][-1:]
+        )
+    # 机型不够大则升级。先用纯算术预筛容量，避免为注定超限的机型跑完整航段评估；
+    # 容差与该机型评估器的容量判断逐字一致，保证「跳过」与「评估后失败」完全等价。
+    boxes_in_plan = _plan_boxes(candidate)
+    total_mass = sum(item["mass"] for item in boxes_in_plan)
+    total_volume = sum(item["volume"] for item in boxes_in_plan)
+    for uav_type in (candidate["uav_type"], "A", "B", "C"):
+        uav = data["uav_types"].get(uav_type)
+        if uav is None:
+            continue
+        if total_mass > uav["payload_max"] + 1e-9:
+            continue
+        if total_volume > uav["volume_max"] + 1e-12:
+            continue
+        trial = copy.deepcopy(candidate)
+        trial["uav_type"] = uav_type
+        if _standalone_route_is_usable(trial, data):
+            return trial
+    return None
+
+
+def _repair_greedy_boxes(
+    solution: list[dict[str, Any]],
+    removed: list[dict[str, Any]],
+    data: dict[str, Any],
+    rng: random.Random | None = None,
+) -> list[dict[str, Any]]:
+    """优先塞回已有架次，实在不行再按服务区聚合新开架次（禁止无意义的一箱一趟扩散）。
+
+    传入 rng 时对候选架次的装载量排序键施加 U(0.85, 1.15) 噪声：
+    纯确定性的修复会让"破坏—修复"退化成固定映射，同一邻域反复得到同一个解。
+    """
+    repaired = _strip_empty_plans(copy.deepcopy(solution))
+    pending = sorted(
+        removed,
+        key=lambda item: (
+            -(item["priority"] or 0.0),
+            item["t_first"] or item["t_expect"] or float("inf"),
+        ),
+    )
+    leftover: list[dict[str, Any]] = []
+    for box in pending:
+        inserted = False
+        # 1) 先尝试插入已有架次（同服务区优先）
+        ranked_indices = sorted(
+            range(len(repaired)),
+            key=lambda idx: (
+                0 if box["service_id"] in repaired[idx]["deliveries"] else 1,
+                len(_plan_boxes(repaired[idx]))
+                * (rng.uniform(0.85, 1.15) if rng is not None else 1.0),
+            ),
+        )
+        for idx in ranked_indices:
+            trial = _try_insert_box_into_plan(repaired[idx], box, data)
+            if trial is not None:
+                repaired[idx] = trial
                 inserted = True
                 break
         if not inserted:
-            return solution
-    return _prioritize_urgent_plans(repaired, data)
+            leftover.append(box)
+
+    # 2) 剩余货箱按服务区聚合，尽量一区一趟（或少数趟）
+    by_service: dict[str, list[dict[str, Any]]] = {}
+    for box in leftover:
+        by_service.setdefault(box["service_id"], []).append(box)
+
+    for service_id, boxes in by_service.items():
+        remaining_boxes = list(boxes)
+        while remaining_boxes:
+            placed = False
+            for uav_type in ("A", "B", "C"):
+                uav = data["uav_types"][uav_type]
+                batch: list[dict[str, Any]] = []
+                mass = 0.0
+                vol = 0.0
+                for box in sorted(remaining_boxes, key=lambda b: -b["mass"]):
+                    if (
+                        mass + box["mass"] <= uav["payload_max"] + 1e-9
+                        and vol + box["volume"] <= uav["volume_max"] + 1e-12
+                    ):
+                        batch.append(box)
+                        mass += box["mass"]
+                        vol += box["volume"]
+                if not batch:
+                    continue
+                plan = {
+                    "uav_type": uav_type,
+                    "route": [
+                        data["origin"],
+                        data["service_map"][service_id],
+                        data["origin"],
+                    ],
+                    "deliveries": {service_id: copy.deepcopy(batch)},
+                }
+                if _standalone_route_is_usable(plan, data):
+                    repaired.append(plan)
+                    batch_ids = {b["box_id"] for b in batch}
+                    remaining_boxes = [
+                        b for b in remaining_boxes if b["box_id"] not in batch_ids
+                    ]
+                    placed = True
+                    break
+            if not placed:
+                # 无法再装，放弃本次修复（返回原解更安全）
+                return _strip_empty_plans(solution)
+
+    return _prioritize_urgent_plans(_strip_empty_plans(repaired), data)
 
 
 def _destroy_random_boxes(
     solution: list[dict[str, Any]], data: dict[str, Any], rng: random.Random
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     box_ids = [box["box_id"] for plan in solution for box in _plan_boxes(plan)]
-    removed_ids = set(rng.sample(box_ids, min(len(box_ids), rng.randint(1, 3))))
+    removed_ids = set(rng.sample(box_ids, min(len(box_ids), rng.randint(3, 12))))
     return _remove_boxes(solution, removed_ids)
 
 
@@ -376,14 +475,14 @@ def _destroy_worst_boxes(
         for row in decoded["deliveries"]
     }
     ranked = sorted(lateness, key=lambda box_id: lateness.get(box_id, 0.0), reverse=True)
-    count = min(len(ranked), rng.randint(1, 3))
+    count = min(len(ranked), rng.randint(3, 12))
     return _remove_boxes(solution, set(ranked[:count]))
 
 
 def _destroy_service(
     solution: list[dict[str, Any]], data: dict[str, Any], rng: random.Random
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    service_ids = list({service_id for plan in solution for service_id in plan["deliveries"]})
+    service_ids = sorted({service_id for plan in solution for service_id in plan["deliveries"]})
     if not service_ids:
         return copy.deepcopy(solution), []
     service_id = rng.choice(service_ids)
@@ -406,52 +505,307 @@ def _destroy_sorties(
     return kept, removed
 
 
+def _destroy_last_sorties(
+    solution: list[dict[str, Any]],
+    data: dict[str, Any],
+    rng: random.Random,
+    decoded: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """移出结束最晚（决定完工时间）的架次，直接攻击 makespan。
+
+    架次结束时刻取决于解码后的资源可用时间，因此必须先有解码结果。
+    decoded 传入调用方已有的评估结果可直接复用；约定其 plan_index 与 solution 的下标一一对应。
+    """
+    if decoded is None:
+        decoded = decode_schedule(solution, data)
+    ranked = sorted(
+        decoded["sorties"],
+        key=lambda item: item["evaluation"]["end_time_s"],
+        reverse=True,
+    )
+    # 至少保留一个架次，否则整解被清空、修复阶段只能全量重建
+    if len(ranked) < 2:
+        return copy.deepcopy(solution), []
+    target_indexes = {
+        sortie["plan_index"]
+        for sortie in ranked[: min(rng.randint(1, 2), len(ranked) - 1)]
+    }
+    kept = [
+        plan for index, plan in enumerate(solution)
+        if index not in target_indexes
+    ]
+    removed = [
+        box for index, plan in enumerate(solution)
+        if index in target_indexes
+        for box in _plan_boxes(plan)
+    ]
+    return kept, removed
+
+
 def _destroy_repair(
     solution: list[dict[str, Any]],
     data: dict[str, Any],
     rng: random.Random,
     operator_weights: dict[str, float] | None = None,
+    decoded: dict[str, Any] | None = None,
 ):
-    """五类破坏与两类修复：紧急修复和通用贪心重插入。"""
-    destroy_names = ("random_box", "worst_box", "service", "sortie", "merge")
+    """五类破坏与两类修复：紧急修复和通用贪心重插入。
+
+    decoded 为主循环已有的解码结果，仅末班架次移除会用到，传入可省一次完整解码。
+    """
+    destroy_names = ("random_box", "worst_box", "service", "sortie", "last")
     destroy = rng.choices(
         destroy_names,
         weights=(
             [operator_weights[name] for name in destroy_names]
             if operator_weights is not None
-            else (0.20, 0.20, 0.15, 0.15, 0.30)
+            else (0.20, 0.20, 0.15, 0.20, 0.25)
         ),
         k=1,
     )[0]
     if destroy == "random_box":
         partial, removed = _destroy_random_boxes(solution, data, rng)
-        return _repair_greedy_boxes(partial, removed, data), "random_box_greedy"
+        return _repair_greedy_boxes(partial, removed, data, rng), "random_box_greedy"
     if destroy == "worst_box":
         partial, removed = _destroy_worst_boxes(solution, data, rng)
         repaired = _repair_urgent_boxes(partial, data)
-        return _repair_greedy_boxes(repaired, removed, data), "worst_box_urgent"
+        return _repair_greedy_boxes(repaired, removed, data, rng), "worst_box_urgent"
     if destroy == "service":
         partial, removed = _destroy_service(solution, data, rng)
-        return _repair_urgent_boxes(_repair_greedy_boxes(partial, removed, data), data), "service_urgent"
+        return _repair_urgent_boxes(_repair_greedy_boxes(partial, removed, data, rng), data), "service_urgent"
     if destroy == "sortie":
         partial, removed = _destroy_sorties(solution, data, rng)
-        return _repair_urgent_boxes(_repair_greedy_boxes(partial, removed, data), data), "sortie_urgent"
-    if len(solution) < 2:
-        return copy.deepcopy(solution), "merge"
-    first_index, second_index = sorted(
-        rng.sample(range(len(solution)), 2), reverse=True
-    )
-    first = solution.pop(first_index)
-    second = solution.pop(second_index)
-    merged = _try_merge(first, second, data)
-    if merged is None:
-        solution.extend([first, second])
-        return _prioritize_urgent_plans(solution, data), "merge_failed"
-    solution.append(merged)
-    return _prioritize_urgent_plans(solution, data), "merge"
+        return _repair_urgent_boxes(_repair_greedy_boxes(partial, removed, data, rng), data), "sortie_urgent"
+    partial, removed = _destroy_last_sorties(solution, data, rng, decoded)
+    return _repair_urgent_boxes(_repair_greedy_boxes(partial, removed, data, rng), data), "last_urgent"
+
+
+def _refine_sortie_order(
+    solution: list[dict[str, Any]],
+    data: dict[str, Any],
+    rng: random.Random,
+    iterations: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """用交换架次排队顺序的局部搜索精修资源等待和硬时限。"""
+    current = copy.deepcopy(solution)
+    current_eval = _evaluate_solution(current, data)
+    for _ in range(iterations):
+        if len(current) < 2:
+            break
+        first_index, second_index = rng.sample(range(len(current)), 2)
+        candidate = copy.deepcopy(current)
+        candidate[first_index], candidate[second_index] = candidate[second_index], candidate[first_index]
+        candidate_eval = _evaluate_solution(candidate, data)
+        candidate_key = (
+            len(candidate_eval["decoded"]["infeasibilities"]),
+            candidate_eval["objective"],
+        )
+        current_key = (
+            len(current_eval["decoded"]["infeasibilities"]),
+            current_eval["objective"],
+        )
+        if candidate_key < current_key:
+            current, current_eval = candidate, candidate_eval
+    return current, current_eval
+
+
+def _split_plan_by_type(
+    plan: dict[str, Any], uav_type: str, data: dict[str, Any]
+) -> list[dict[str, Any]] | None:
+    """把架次的货箱改用 uav_type 承运；按服务区拆分，每趟尽量装满。
+
+    任一货箱装不下、或任一新架次能量不可行时返回 None，调用方保持原方案。
+    """
+    uav = data["uav_types"].get(uav_type)
+    if uav is None:
+        return None
+    origin = data["origin"]
+    repacked: list[dict[str, Any]] = []
+    for service_id, boxes in plan["deliveries"].items():
+        pending = sorted(copy.deepcopy(boxes), key=lambda item: -item["mass"])
+        while pending:
+            batch: list[dict[str, Any]] = []
+            mass = volume = 0.0
+            for item in pending:
+                if (
+                    mass + item["mass"] <= uav["payload_max"] + 1e-9
+                    and volume + item["volume"] <= uav["volume_max"] + 1e-12
+                ):
+                    batch.append(item)
+                    mass += item["mass"]
+                    volume += item["volume"]
+            if not batch:
+                return None
+            candidate = {
+                "uav_type": uav_type,
+                "route": [origin, data["service_map"][service_id], origin],
+                "deliveries": {service_id: batch},
+            }
+            if not _standalone_route_is_usable(candidate, data):
+                return None
+            repacked.append(candidate)
+            taken = {item["box_id"] for item in batch}
+            pending = [item for item in pending if item["box_id"] not in taken]
+    return repacked
+
+
+def _refine_uav_type(
+    solution: list[dict[str, Any]],
+    data: dict[str, Any],
+    max_rounds: int = 200,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """机型重分配精修：反复执行收益最大的机型降级，直到无改善。
+
+    机队为 A×4、B×2、C×2，而组批倾向选用大载荷机型，使 C 型成为串行瓶颈——
+    完工时间由最忙的两架 C 型无人机串行若干趟决定，同时 4 架 A 型大量闲置。
+    把一个架次改用更小机型承运（装不下就拆成多趟），可把 C 型的负载分摊出去，
+    直接降低占目标约六成的完工时间项。
+    """
+    current = copy.deepcopy(solution)
+    current_eval = _evaluate_solution(current, data)
+    for _ in range(max_rounds):
+        best: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
+        for index, plan in enumerate(current):
+            if plan["uav_type"] == "A":
+                continue
+            for uav_type in ("A", "B"):
+                if uav_type == plan["uav_type"]:
+                    continue
+                repacked = _split_plan_by_type(plan, uav_type, data)
+                if repacked is None:
+                    continue
+                trial = _prioritize_urgent_plans(
+                    [item for i, item in enumerate(current) if i != index] + repacked,
+                    data,
+                )
+                trial_eval = _evaluate_solution(trial, data)
+                if trial_eval["decoded"]["infeasibilities"]:
+                    continue
+                if trial_eval["objective"] >= current_eval["objective"] - 1e-9:
+                    continue
+                if best is None or trial_eval["objective"] < best[0]["objective"]:
+                    best = (trial_eval, trial)
+        if best is None:
+            break
+        current_eval, current = best
+    return current, current_eval
+
+
+def _nearest_service_order(
+    service_ids: Any, data: dict[str, Any]
+) -> list[str]:
+    """给出从 O01 出发的最近邻服务区访问顺序。"""
+    remaining = list(service_ids)
+    service_map = data["service_map"]
+    current = data["origin"]
+    order: list[str] = []
+    while remaining:
+        nxt = min(
+            remaining,
+            key=lambda sid: haversine_m(
+                current["lon"], current["lat"],
+                service_map[sid]["lon"], service_map[sid]["lat"],
+            ),
+        )
+        order.append(nxt)
+        current = service_map[nxt]
+        remaining.remove(nxt)
+    return order
+
+
+def _merge_candidates(
+    first: dict[str, Any], second: dict[str, Any], data: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """把两个架次并为多点架次的全部可行候选（含机型与访问顺序选择）。
+
+    先用最大机型的容量做预筛，把注定装不下的组合挡在完整评估之外。
+    """
+    merged: dict[str, list[dict[str, Any]]] = {}
+    for plan in (first, second):
+        for service_id, boxes in plan["deliveries"].items():
+            merged.setdefault(service_id, []).extend(copy.deepcopy(boxes))
+    total_mass = sum(box["mass"] for boxes in merged.values() for box in boxes)
+    total_volume = sum(box["volume"] for boxes in merged.values() for box in boxes)
+    largest = data["uav_types"]["C"]
+    if (
+        total_mass > largest["payload_max"] + 1e-9
+        or total_volume > largest["volume_max"] + 1e-12
+    ):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, tuple[str, ...]]] = set()
+    orders = [_nearest_service_order(merged, data), list(merged)]
+    for uav_type in ("C", "B", "A"):
+        uav = data["uav_types"][uav_type]
+        if (
+            total_mass > uav["payload_max"] + 1e-9
+            or total_volume > uav["volume_max"] + 1e-12
+        ):
+            continue
+        for order in orders:
+            key = (uav_type, tuple(order))
+            if key in seen:
+                continue
+            seen.add(key)
+            candidate = {
+                "uav_type": uav_type,
+                "route": [
+                    data["origin"],
+                    *[data["service_map"][sid] for sid in order],
+                    data["origin"],
+                ],
+                "deliveries": {sid: merged[sid] for sid in order},
+            }
+            if _standalone_route_is_usable(candidate, data):
+                out.append(candidate)
+    return out
+
+
+def _refine_merge(
+    solution: list[dict[str, Any]],
+    data: dict[str, Any],
+    max_rounds: int = 200,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """合并精修：反复执行收益最大的架次合并，直到无改善。
+
+    机型重分配精修改用更小机型承运时会拆出大量单点小架次（同一服务区被反复
+    拆趟），本步骤把可并的架次并成多点架次：既收回架次数，也因总飞行距离缩短
+    而降低能耗，同时用上问题二「一个架次可访问多个服务区」的能力。
+    """
+    current = copy.deepcopy(solution)
+    current_eval = _evaluate_solution(current, data)
+    for _ in range(max_rounds):
+        best: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
+        count = len(current)
+        for first_index in range(count):
+            for second_index in range(first_index + 1, count):
+                for candidate in _merge_candidates(
+                    current[first_index], current[second_index], data
+                ):
+                    trial = _prioritize_urgent_plans(
+                        [
+                            plan
+                            for index, plan in enumerate(current)
+                            if index not in (first_index, second_index)
+                        ]
+                        + [candidate],
+                        data,
+                    )
+                    trial_eval = _evaluate_solution(trial, data)
+                    if trial_eval["decoded"]["infeasibilities"]:
+                        continue
+                    if trial_eval["objective"] >= current_eval["objective"] - 1e-9:
+                        continue
+                    if best is None or trial_eval["objective"] < best[0]["objective"]:
+                        best = (trial_eval, trial)
+        if best is None:
+            break
+        current_eval, current = best
+    return current, current_eval
 
 
 def _evaluate_solution(solution: list[dict[str, Any]], data: dict[str, Any]) -> dict[str, Any]:
+    solution = _strip_empty_plans(solution)
     decoded = decode_schedule(solution, data)
     deliveries = decoded["deliveries"]
     weights = [row["priority"] for row in deliveries]
@@ -487,38 +841,83 @@ def _evaluate_solution(solution: list[dict[str, Any]], data: dict[str, Any]) -> 
         "energy_kwh": energy,
         "sorties": len(solution),
         "decoded": decoded,
+        "plans": solution,
     }
 
 
-def run(iterations: int = 200, seed: int = 42) -> dict[str, Any]:
+def _search_score(evaluation: dict[str, Any]) -> float:
+    """在综合目标外给可行多点架次保留探索奖励。"""
+    multi_stop = sum(
+        len([
+            segment for segment in sortie["evaluation"]["segments"]
+            if segment["destination"] != "O01"
+        ]) > 1
+        for sortie in evaluation["decoded"]["sorties"]
+    )
+    return evaluation["objective"] - 0.5 * multi_stop
+
+
+def run(iterations: int = 2000, seed: int = 12, refinement_iterations: int = 1000) -> dict[str, Any]:
     data = load_problem_data()
     rng = random.Random(seed)
-    current = initial_solution(data)
+    progress_interval = max(1, min(50, iterations // 20))
+    print(
+        f"[ALNS] 开始：{iterations} 次迭代，"
+        f"{refinement_iterations} 次顺序精修，随机种子={seed}",
+        flush=True,
+    )
+    current = _strip_empty_plans(initial_solution(data))
+    current = _repair_urgent_order(current, data)
+    current = _repair_urgent_boxes(current, data)
+    current = _repair_urgent_order(current, data)
     current_eval = _evaluate_solution(current, data)
+    current = current_eval.get("plans", current)
     best = copy.deepcopy(current)
     best_eval = current_eval
-    temperature = max(1.0, current_eval["objective"] * 0.05)
+    # 不让硬约束罚项（1e6/项）把退火温度放大到失去筛选作用。
+    temperature = max(0.05, min(current_eval["objective"] * 0.05, 10.0))
+    print(
+        f"[ALNS] 初始解：架次={current_eval['sorties']}，"
+        f"目标={current_eval['objective']:.4f}，"
+        f"可行={not current_eval['decoded']['infeasibilities']}，"
+        f"初始温度={temperature:.4f}",
+        flush=True,
+    )
     operator_weights = {
         "random_box": 1.0,
         "worst_box": 1.0,
         "service": 1.0,
         "sortie": 1.0,
-        "merge": 1.0,
+        "last": 1.0,
     }
+    operator_scores = {name: 0.0 for name in operator_weights}
+    operator_counts = {name: 0 for name in operator_weights}
     log_rows = []
+    accepted_count = 0
+    # 权重更新周期：论文口径为每 100 次；短迭代时按预算的 1/10 收缩，避免一次都不触发
+    update_interval = max(1, min(100, iterations // 10))
 
     for iteration in range(iterations):
         candidate, operator = _destroy_repair(
-            copy.deepcopy(current), data, rng, operator_weights
+            copy.deepcopy(current), data, rng, operator_weights,
+            current_eval["decoded"],
         )
         candidate_eval = _evaluate_solution(candidate, data)
-        change = candidate_eval["objective"] - current_eval["objective"]
+        change = _search_score(candidate_eval) - _search_score(current_eval)
         accepted = change <= 0 or rng.random() < math.exp(-change / max(temperature, 1e-9))
+        if (
+            candidate_eval["decoded"]["feasible"]
+            and candidate_eval["sorties"] < current_eval["sorties"]
+        ):
+            accepted = True
         if accepted:
-            current, current_eval = candidate, candidate_eval
+            accepted_count += 1
+            current = candidate_eval.get("plans", _strip_empty_plans(candidate))
+            current_eval = candidate_eval
         new_best = candidate_eval["objective"] < best_eval["objective"]
         if new_best:
-            best, best_eval = copy.deepcopy(candidate), candidate_eval
+            best = copy.deepcopy(candidate_eval.get("plans", _strip_empty_plans(candidate)))
+            best_eval = candidate_eval
         operator_name = next(
             name for name in operator_weights if operator.startswith(name)
         )
@@ -527,14 +926,31 @@ def run(iterations: int = 200, seed: int = 42) -> dict[str, Any]:
             reward = max(reward, 3.0)
         elif accepted:
             reward = max(reward, 1.0)
-        operator_weights[operator_name] = max(
-            0.05,
-            0.9 * operator_weights[operator_name] + 0.1 * reward,
-        )
+        operator_scores[operator_name] += reward
+        operator_counts[operator_name] += 1
+        if (iteration + 1) % update_interval == 0:
+            for name in operator_weights:
+                if operator_counts[name] == 0:
+                    continue
+                average_score = operator_scores[name] / operator_counts[name]
+                operator_weights[name] = max(
+                    0.05,
+                    0.5 * operator_weights[name] + 0.5 * average_score,
+                )
+            operator_scores = {name: 0.0 for name in operator_weights}
+            operator_counts = {name: 0 for name in operator_weights}
         log_rows.append({
             "iteration": iteration,
             "current_objective": current_eval["objective"],
             "best_objective": best_eval["objective"],
+            "current_timeliness_s": current_eval["timeliness_s"],
+            "current_makespan_s": current_eval["makespan_s"],
+            "current_energy_kwh": current_eval["energy_kwh"],
+            "current_sorties": current_eval["sorties"],
+            "best_timeliness_s": best_eval["timeliness_s"],
+            "best_makespan_s": best_eval["makespan_s"],
+            "best_energy_kwh": best_eval["energy_kwh"],
+            "best_sorties": best_eval["sorties"],
             "operator": operator,
             "accepted": accepted,
             "feasible": not candidate_eval["decoded"]["infeasibilities"],
@@ -542,23 +958,69 @@ def run(iterations: int = 200, seed: int = 42) -> dict[str, Any]:
             "weight_" + operator_name: operator_weights[operator_name],
         })
         temperature *= 0.995
+        if (iteration + 1) % progress_interval == 0 or iteration == 0:
+            print(
+                f"[ALNS] {iteration + 1:>4}/{iterations}  "
+                f"当前={current_eval['objective']:.4f}  "
+                f"最优={best_eval['objective']:.4f}  "
+                f"架次={best_eval['sorties']}  "
+                f"可行={not best_eval['decoded']['infeasibilities']}  "
+                f"接受率={accepted_count / (iteration + 1):.1%}",
+                flush=True,
+            )
+
+    print(
+        f"[ALNS] 搜索完成，开始 {refinement_iterations} 次顺序精修",
+        flush=True,
+    )
+    best, best_eval = _refine_sortie_order(
+        best, data, rng, refinement_iterations
+    )
+    print(
+        f"[ALNS] 顺序精修完成：最优={best_eval['objective']:.4f}，"
+        f"架次={best_eval['sorties']}",
+        flush=True,
+    )
+    best, best_eval = _refine_uav_type(best, data)
+    print(
+        f"[ALNS] 机型重分配精修完成：最优={best_eval['objective']:.4f}，"
+        f"架次={best_eval['sorties']}",
+        flush=True,
+    )
+    best, best_eval = _refine_merge(best, data)
+    best = _strip_empty_plans(best_eval.get("plans", best))
+    best_eval = _evaluate_solution(best, data)
+    best = best_eval.get("plans", best)
+    print(
+        f"[ALNS] 合并精修完成：最优={best_eval['objective']:.4f}，"
+        f"架次={best_eval['sorties']}，"
+        f"可行={not best_eval['decoded']['infeasibilities']}",
+        flush=True,
+    )
 
     pd.DataFrame(log_rows).to_csv(
         RESULT_DIR / "q2_alns_log.csv", index=False, encoding="utf-8-sig"
     )
     sortie_rows = []
     delivery_rows = []
+    sortie_index = 0
     for sortie in best_eval["decoded"]["sorties"]:
         evaluation = sortie["evaluation"]
+        # 跳过无交付的空架次
+        if not evaluation["deliveries"]:
+            continue
+        sortie_index += 1
+        sortie_id = f"Q2-{sortie_index:03d}"
+        route_services = "->".join(
+            row["destination"] for row in evaluation["segments"]
+            if row["destination"] != "O01"
+        )
         sortie_rows.append({
-            "架次编号": sortie["sortie_id"],
+            "架次编号": sortie_id,
             "无人机编号": sortie["vehicle_id"],
             "电池编号": sortie["battery_id"],
             "机型": evaluation["uav_type"],
-            "服务区访问顺序": "->".join(
-                row["destination"] for row in evaluation["segments"]
-                if row["destination"] != "O01"
-            ),
+            "服务区访问顺序": route_services,
             "开始时刻_s": evaluation["start_time_s"],
             "结束时刻_s": evaluation["end_time_s"],
             "总能耗_kWh": evaluation["total_energy_kwh"],
@@ -568,7 +1030,7 @@ def run(iterations: int = 200, seed: int = 42) -> dict[str, Any]:
         })
         for delivery in evaluation["deliveries"]:
             delivery_rows.append({
-                "架次编号": sortie["sortie_id"],
+                "架次编号": sortie_id,
                 "无人机编号": sortie["vehicle_id"],
                 **delivery,
             })
@@ -578,19 +1040,33 @@ def run(iterations: int = 200, seed: int = 42) -> dict[str, Any]:
     pd.DataFrame(delivery_rows).to_csv(
         RESULT_DIR / "q2_deliveries.csv", index=False, encoding="utf-8-sig"
     )
+    # 独立一致性摘要
+    box_ids = [row["box_id"] for row in delivery_rows]
+    multi_stop = sum(1 for row in sortie_rows if "->" in str(row["服务区访问顺序"]))
     summary = {
         "objective": best_eval["objective"],
         "timeliness_s": best_eval["timeliness_s"],
         "makespan_s": best_eval["makespan_s"],
         "energy_kwh": best_eval["energy_kwh"],
-        "sorties": best_eval["sorties"],
+        "sorties": len(sortie_rows),
+        "multi_stop_sorties": multi_stop,
+        "delivered_boxes": len(box_ids),
+        "unique_boxes": len(set(box_ids)),
+        "empty_sorties_filtered": True,
+        "alns_iterations": iterations,
+        "refinement_iterations": refinement_iterations,
         "feasible": not best_eval["decoded"]["infeasibilities"],
         "infeasibilities": best_eval["decoded"]["infeasibilities"],
     }
     (RESULT_DIR / "q2_alns_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    return {"plans": best, "evaluation": best_eval, "log": log_rows}
+    print(
+        f"[ALNS] 结果已写入 {RESULT_DIR}："
+        f"{len(sortie_rows)} 架次，能耗={best_eval['energy_kwh']:.3f} kWh",
+        flush=True,
+    )
+    return {"plans": best, "evaluation": best_eval, "log": log_rows, "summary": summary}
 
 
 if __name__ == "__main__":
@@ -599,3 +1075,7 @@ if __name__ == "__main__":
         key: result["evaluation"][key]
         for key in ("objective", "timeliness_s", "makespan_s", "energy_kwh", "sorties")
     }, ensure_ascii=False, indent=2))
+    from q2_plot import main as plot_results
+
+    print("[ALNS] 开始生成结果图", flush=True)
+    plot_results()
