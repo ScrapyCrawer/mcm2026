@@ -28,7 +28,8 @@ from typing import Any
 
 import numpy as np
 
-CODE_DIR = Path(__file__).resolve().parent
+# 本文件在 code/q3_test/ 下，上溯一层才是 code/（q3_* 模块所在处）
+CODE_DIR = Path(__file__).resolve().parent.parent
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
@@ -189,6 +190,34 @@ def main() -> None:
 
     q3_relay.relay_leg_geometry = original_geometry
     q3_relay._GEOMETRY_CACHE.clear()
+
+    # 再对 A / B 各跑一次同参数搜索：热启动的差距不代表搜索结果，得让搜索说话
+    print(f"\n{'=' * 72}\n对 A / B 各跑 4000 次迭代搜索\n{'=' * 72}")
+    import random
+
+    from q3_alns import _apply_operator, _repair_greedy_boxes, _strip_empty_plans
+    for row in rows:
+        if row["方案"] not in ("A", "B"):
+            continue
+        rng = random.Random(42)
+        solution = _strip_empty_plans(load_warm_start(data))
+        best_eval = evaluate(solution, data, row["_table"], relay_params)
+        best = solution
+        for _ in range(4000):
+            picked = rng.choices(["random_box", "service", "sortie", "delay"],
+                                 weights=[1.0] * 4)[0]
+            candidate, removed = _apply_operator(picked, best, data, rng)
+            candidate = _repair_greedy_boxes(candidate, removed, data, rng)
+            trial = evaluate(candidate, data, row["_table"], relay_params)
+            if (trial["violations"], trial["outage_s"], trial["objective"]) < \
+               (best_eval["violations"], best_eval["outage_s"], best_eval["objective"]):
+                best, best_eval = candidate, trial
+        row["搜索后违约"] = best_eval["violations"]
+        row["搜索后中断_s"] = round(best_eval["outage_s"], 1)
+        row["搜索后联合完工_s"] = round(best_eval["makespan_s"], 1)
+        print(f"  [{row['方案']}] 搜索后：违约 {best_eval['violations']}，"
+              f"中断 {best_eval['outage_s']:.0f} s，"
+              f"完工 {best_eval['makespan_s']:.0f} s", flush=True)
 
     print(f"\n{'=' * 72}\n对照汇总\n{'=' * 72}")
     import pandas as pd

@@ -14,9 +14,21 @@ from __future__ import annotations
 
 from typing import Any
 
-from q2_alns import WEIGHTS
+from q2_alns import WEIGHTS as _Q2_WEIGHTS
 from q2_alns import _strip_empty_plans
 from q3_decoder import joint_decode
+
+# 本问题自己的权重副本：初值与问题二一致，权重扫描时**就地覆盖**它。
+# 不能直接用问题二的 ``WEIGHTS`` 对象——改它会污染问题二。
+WEIGHTS: dict[str, float] = dict(_Q2_WEIGHTS)
+
+
+def set_weights(overrides: dict[str, float] | None) -> dict[str, float]:
+    """覆盖四项权重（``None`` 表示恢复问题二的初值）。返回覆盖后的权重。"""
+    WEIGHTS.clear()
+    WEIGHTS.update(_Q2_WEIGHTS if overrides is None else overrides)
+    return dict(WEIGHTS)
+
 
 # 硬约束违约的罚值，与问题二同量级（问题二是 1e6/项）
 HARD_PENALTY_PER_ITEM = 1e6

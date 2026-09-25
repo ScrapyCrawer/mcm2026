@@ -83,12 +83,18 @@ def write_tables(result: dict[str, Any]) -> dict[str, Path]:
     pd.DataFrame(sites_rows).to_csv(path, index=False, encoding="utf-8-sig")
     written["q3_sites.csv"] = path
 
+    from q2_evaluator import segment_geometry_between  # noqa: PLC0415
+
+    node_by_id = {"O01": result["data"]["origin"], **result["data"]["service_map"]}
     leg_rows = []
     for key, runs in sorted(table["leg_runs"].items()):
         origin, destination = key.split("->")
         relay_runs = [run for run in runs if run[2] >= 0]
+        geometry = segment_geometry_between(node_by_id[origin],
+                                            node_by_id[destination])
         leg_rows.append({
-            "起节点": origin, "讫节点": destination, "航段长_km": "",
+            "起节点": origin, "讫节点": destination,
+            "航段长_km": round(geometry["distance_m"] / 1000.0, 3),
             "通信方式": "中继" if relay_runs else "直连",
             "区间数": len(runs),
             "中继区间数": len(relay_runs),
@@ -97,9 +103,12 @@ def write_tables(result: dict[str, Any]) -> dict[str, Path]:
         })
     for key in sorted(table["infeasible_legs"]):
         origin, destination = key.split("->")
-        leg_rows.append({"起节点": origin, "讫节点": destination, "航段长_km": "",
-                         "通信方式": "不可行", "区间数": 0, "中继区间数": 0,
-                         "保障站编号": ""})
+        geometry = segment_geometry_between(node_by_id[origin],
+                                            node_by_id[destination])
+        leg_rows.append({
+            "起节点": origin, "讫节点": destination,
+            "航段长_km": round(geometry["distance_m"] / 1000.0, 3),
+            "通信方式": "不可行", "区间数": 0, "中继区间数": 0, "保障站编号": ""})
     path = TABLES / "q3_leg_cover.csv"
     pd.DataFrame(leg_rows).to_csv(path, index=False, encoding="utf-8-sig")
     written["q3_leg_cover.csv"] = path
@@ -341,14 +350,105 @@ def relay_sweep(result: dict[str, Any], counts: tuple[int, ...] = (2, 3, 4, 5, 6
     return pd.DataFrame(rows)
 
 
+# ---------------------------------------------------------------- 方案对比
+
+# 六组权重（及时性 / 联合完成时间 / 总能耗 / 两类架次）。问题二的初值是 (3, 1.5, 1, 0.5)，
+# 此处保持"均衡"档与之一致，其余各档把某一项抬高到 6、其余压到 1。
+WEIGHT_SCENARIOS: list[tuple[str, dict[str, float] | None]] = [
+    ("及时配送优先", {"timeliness": 6.0, "makespan": 1.0, "energy": 1.0, "sorties": 0.5}),
+    ("快速完成优先", {"timeliness": 1.0, "makespan": 6.0, "energy": 1.0, "sorties": 0.5}),
+    ("节能优先", {"timeliness": 1.0, "makespan": 1.0, "energy": 6.0, "sorties": 0.5}),
+    ("少架次优先", {"timeliness": 1.0, "makespan": 1.0, "energy": 1.0, "sorties": 6.0}),
+    ("推荐（均衡）", None),
+]
+
+
+def scenario_compare(iterations: int = 3000, refinement_iterations: int = 1000,
+                     seed: int = 42) -> pd.DataFrame:
+    """多权重情景对比：问题二基准 + 四种偏好 + 推荐方案。
+
+    题目要求"说明各指标之间的权衡关系"，单一权重的一组解回答不了；而验收清单也明确
+    要求比较"及时配送 / 快速完成 / 节能 / 推荐"几套方案。故按几组固定权重各跑一次搜索，
+    把**原始指标**并排列出。
+
+    **注意口径**：不同权重下的综合目标值不可横向比较（尺度是建模选择），所以本表只列
+    原始指标——加权迟到、完成时间、运输能耗、中继能耗、两类架次数、硬约束是否通过。
+    问题二基准取自其落盘结果（无中继），只用于对照"通信保障的代价"。
+    """
+    from q3_alns import run as solve  # noqa: PLC0415
+
+    rows: list[dict[str, Any]] = []
+
+    # 问题二基准：直接读它自己的落盘结果（无中继、无通信约束）
+    try:
+        base = pd.read_csv(TABLES / "q2_experiment_main.csv",
+                           encoding="utf-8-sig").iloc[0]
+        rows.append({
+            "方案": "问题二基准（无中继）",
+            "权重": "—",
+            "加权迟到_s": round(float(base["加权迟到时间_s"]), 1),
+            "联合完成时间_s": round(float(base["完工时间_s"]), 1),
+            "运输能耗_kWh": round(float(base["总能耗_kWh"]), 3),
+            "中继能耗_kWh": 0.0,
+            "总能耗_kWh": round(float(base["总能耗_kWh"]), 3),
+            "运输架次": int(base["架次数"]),
+            "中继架次": 0,
+            "硬约束违约": int(base["硬约束违约数"]),
+            "零中断": "—",
+        })
+    except (FileNotFoundError, KeyError) as error:
+        print(f"　[提示] 未读到问题二基准：{error}")
+
+    for name, weights in WEIGHT_SCENARIOS:
+        # **从推荐方案出发搜索**，否则各情景会退化成同一个点：朴素解起点的 ALNS 在严格
+        # 口径下搜不到可行方案（自己的解都被热启动方案支配），多起点收口于是一律采用未
+        # 改进的热启动方案，五行数字完全相同，权衡图失去意义。改从推荐方案出发后，各权重
+        # 才能真正朝各自偏好方向改进（实测：节能优先 8769 s/72.721 kWh，少架次优先
+        # 22+3 架次/9719 s，及时配送优先 9104 s/76.349 kWh，五者重新分开）。
+        result = solve(iterations=iterations, seed=seed,
+                       refinement_iterations=refinement_iterations,
+                       weights=weights, initial="warm", verbose=False)
+        evaluation = result["evaluation"]
+        rows.append({
+            "方案": name,
+            "权重": "初始" if weights is None else "/".join(
+                f"{weights[key]:g}" for key in
+                ("timeliness", "makespan", "energy", "sorties")),
+            "加权迟到_s": round(evaluation["timeliness_s"], 1),
+            "联合完成时间_s": round(evaluation["makespan_s"], 1),
+            "运输能耗_kWh": round(evaluation["transport_energy_kwh"], 3),
+            "中继能耗_kWh": round(evaluation["relay_energy_kwh"], 3),
+            "总能耗_kWh": round(evaluation["energy_kwh"], 3),
+            "运输架次": evaluation["transport_sorties"],
+            "中继架次": evaluation["relay_sorties"],
+            "硬约束违约": evaluation["violations"],
+            "零中断": evaluation["outage_s"] <= 1e-9,
+        })
+        print(f"　{name:12s} 迟到 {evaluation['timeliness_s']:7.1f} s  "
+              f"完工 {evaluation['makespan_s']:7.0f} s  "
+              f"能耗 {evaluation['energy_kwh']:6.2f} kWh  "
+              f"架次 {evaluation['transport_sorties']}+{evaluation['relay_sorties']}  "
+              f"违约 {evaluation['violations']}", flush=True)
+
+    from q3_evaluator import set_weights  # noqa: PLC0415
+
+    set_weights(None)          # 恢复初值，别把偏好留给后续调用
+    return pd.DataFrame(rows)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="问题三：通信约束下的运输与中继联合调度")
     parser.add_argument("--iterations", type=int, default=4000)
     parser.add_argument("--refinement-iterations", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--initial", choices=("warm", "naive"), default="naive",
+                        help="初始解：naive=问题一风格单点朴素解（默认，与参考实现一致，"
+                             "收敛过程可观察），warm=问题二推荐方案（热启动，曲线为平线）")
     parser.add_argument("--no-plot", action="store_true")
     parser.add_argument("--sweep", action="store_true",
                         help="额外做中继机数量的情景对照（输出 q3_relay_sweep.csv）")
+    parser.add_argument("--weights-sweep", action="store_true",
+                        help="额外做多权重方案对比（输出 q3_scenario_compare.csv）")
     args = parser.parse_args()
 
     from q3_data import ensure_project_root
@@ -363,7 +463,8 @@ def main() -> None:
 
     started = _stage(1, "联合求解（含通信几何预计算，首次运行较慢）")
     result = solve(iterations=args.iterations, seed=args.seed,
-                   refinement_iterations=args.refinement_iterations)
+                   refinement_iterations=args.refinement_iterations,
+                   initial=args.initial)
     _stage_done(started, f"目标值 {result['evaluation']['objective']:.4f}")
 
     started = _stage(2, "结果表落盘")
@@ -406,6 +507,19 @@ def main() -> None:
     for column, value in main_row.iloc[0].items():
         print(f"　　{column}: {value}", flush=True)
     _stage_done(started)
+
+    if args.weights_sweep:
+        started = _stage(5, "多权重方案对比（问题二基准 + 四种偏好 + 推荐）")
+        # **必须与主流程同口径**：先前用本函数的默认 3000 次迭代，而主流程是 4000 次，
+        # 于是表里"推荐（均衡）"一行（3000 次的结果）与主结果（4000 次）对不上同一个数
+        # ——同一权重、同一方案名却给出两个完工时间，是论文里会被直接质疑的硬伤。
+        compare = scenario_compare(iterations=args.iterations,
+                                   refinement_iterations=args.refinement_iterations,
+                                   seed=args.seed)
+        compare_path = TABLES / "q3_scenario_compare.csv"
+        compare.to_csv(compare_path, index=False, encoding="utf-8-sig")
+        print("\n" + compare.to_string(index=False), flush=True)
+        _stage_done(started, f"已写入 {compare_path.name}")
 
     if args.sweep:
         started = _stage(5, "中继机数量情景对照")

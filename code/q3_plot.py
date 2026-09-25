@@ -3,12 +3,16 @@
 本脚本只负责出图：输入全部来自 ``results/tables/`` 下由问题三求解脚本生成的
 结果表（``q3_sites.csv`` 等），不重算任何调度，也不写回任何数据文件。
 
-要画的 8 张图
+要画的 11 张图
 -------------
-3_1 链路预算与覆盖半径      3_5 联合甘特图
-3_2 通信阴影与直连盲区      3_6 通信状态时间线
-3_3 中继选址依据            3_7 四指标权衡
-3_4 联合航线图              3_8 可行性与通信连续性检验
+3_1 链路预算与覆盖半径      3_6 通信状态时间线
+3_2 通信阴影与直连盲区      3_7 四指标权衡
+3_3 中继选址依据            3_8 逐箱送达时刻
+3_4 联合航线图              3_9 中继能源组件 SOC 轨迹
+3_5 联合甘特图              3_10 资源可行性占用画像
+
+另有一张「3_8 可行性与通信连续性检验」（``_plot_feasibility``）：它与「逐箱送达
+时刻」共用图号 3_8，两图文件名不同（按名称区分），正文引用时需注意不要混号。
 
 用法
 ----
@@ -36,7 +40,7 @@ from utils.helpers import TABLES, bootstrap
 from utils.plot_style import INK, PALETTE, save, setup
 from utils.dem_utils import _load as load_dem
 from utils.dem_utils import elev_at
-from utils.flight_physics import haversine_m
+from utils.flight_physics import haversine_m, segment_time
 from q1_data import load_nodes
 from q3_data import load_q3_data
 from q3_comms import (
@@ -59,6 +63,19 @@ UAV_COLORS = {"A": PALETTE[7], "B": PALETTE[0], "C": PALETTE[1]}
 
 # 中继无人机相关元素的统一色（与三类运输机型、三类通信状态都不撞色）
 RELAY_COLOR = PALETTE[6]
+
+# 图 3-10 的四类资源占用状态配色：同一含义在四类资源间保持同色
+# （蓝 = 执行任务，橙 = 充电/换电，青 = 地面作业，浅灰 = 空闲/待命）
+RESOURCE_COLORS = {
+    "飞行": PALETTE[0], "任务占用": PALETTE[0],
+    "充电": PALETTE[1], "换电": PALETTE[1], "换电周转": PALETTE[1],
+    "地面作业": PALETTE[2],
+    "空闲": INK["grid"], "待命": INK["grid"],
+}
+
+# 图 3-9 的组件轨迹配色循环：避开对白底对比度不足的黄（PALETTE[3]）与洋红（PALETTE[4]）
+COMPONENT_COLORS = [PALETTE[0], PALETTE[1], PALETTE[2], PALETTE[6], PALETTE[7],
+                    PALETTE[5]]
 
 _TRUE_TOKENS = {"true", "1", "1.0", "是", "y", "yes", "选中"}
 
@@ -246,16 +263,59 @@ def _plot_link_budget() -> None:
 # ---------------------------------------------------------------- 图 3-2
 
 
+def _direct_coverage(origin, services, link, budget, agl_m, step_m=150.0):
+    """在 150 m 网格上算「运输机离地 ``agl_m`` 时能否直连 G01」，返回 (经度轴, 纬度轴, 覆盖阵)。
+
+    这是材料所说的"通信阴影图"的做法：**网格化算直连覆盖，得到面而不是线**。每个格点用
+    自己的地面高程加 ``agl_m`` 作为运输机海拔，与网关端点按附录 3 的链路预算判定。
+
+    注意覆盖与航段是两回事：航段的巡航海拔取"该航段最高地形 + 50 m"，是逐航段变化的；
+    这里的覆盖面是**固定离地高度下**的全域视角，用来回答"这片山沟上空通信到底通不通"。
+    """
+    from q3_comms import gateway_position, path_loss_many
+    from utils.dem_utils import elev_at
+
+    nodes = [origin, *services]
+    margin = 0.035                      # 约 3.5 km 的展示外扩
+    lat0 = min(node["lat"] for node in nodes) - margin
+    lat1 = max(node["lat"] for node in nodes) + margin
+    lon0 = min(node["lon"] for node in nodes) - margin
+    lon1 = max(node["lon"] for node in nodes) + margin
+    dlat = step_m / 110900.0
+    dlon = step_m / (111320.0 * float(np.cos(np.radians(origin["lat"]))))
+    lons = np.arange(lon0, lon1 + dlon, dlon)
+    lats = np.arange(lat0, lat1 + dlat, dlat)
+    lon_grid, lat_grid = np.meshgrid(lons, lats)
+    ground = np.empty_like(lon_grid)
+    for row in range(lon_grid.shape[0]):
+        for col in range(lon_grid.shape[1]):
+            ground[row, col] = elev_at(lon_grid[row, col], lat_grid[row, col])
+    points = np.column_stack([lon_grid.ravel(), lat_grid.ravel(),
+                              (ground + agl_m).ravel()])
+    loss, _ = path_loss_many(gateway_position(origin, link), points, link)
+    covered = (loss <= budget["transport_gateway"] + 1e-9).reshape(lon_grid.shape)
+    return lons, lats, covered
+
+
 def _plot_shadow(leg_cover: pd.DataFrame, sorties: pd.DataFrame,
                  sites: pd.DataFrame) -> None:
-    """通信阴影分析：DEM 底图 + 直连航段（实线）/ 需中继航段（虚线）+ 候选站。
+    """通信阴影分析：**直连覆盖面** + 航段 + 节点 + 中继站。
 
-    ``q3_leg_cover.csv`` 覆盖的是**全部候选航段**（而不只是方案用到的那些），
-    所以画两层：背景层铺满整个航段集合，用颜色与线型直接暴露盲区走廊；前景层
-    把方案真正飞过的航段描粗，方案与地形阴影的关系一目了然。
+    材料要求"在 150 m 网格上计算离地 30 m 与离地 300 m 的直连覆盖，得到通信阴影图"，
+    所以本图是**两个面的对照**：左为离地 30 m、右为离地 300 m。面铺出"哪里通、哪里断"，
+    其上再叠方案航段（实线直连 / 虚线有盲区）与选中站，线与面的关系一目了然。
+
+    ``q3_leg_cover.csv`` 覆盖全部候选航段而非只有方案用到的，故航段分两层画：背景层铺满
+    整个航段集合（暴露盲区走廊），前景层把方案真正飞过的描粗。
     """
+    from q3_comms import link_budget
+    from q3_data import load_q3_data
+
     origin, services = load_nodes()
     node_map = {node["id"]: node for node in [origin, *services]}
+    q3 = load_q3_data()
+    link = q3["link"]
+    budget = link_budget(link)
 
     frame = leg_cover.copy()
     frame["_a"] = frame["起节点"].astype(str).str.strip()
@@ -283,80 +343,79 @@ def _plot_shadow(leg_cover: pd.DataFrame, sorties: pd.DataFrame,
         flown |= {tuple(sorted((a, b))) for a, b in zip(route[:-1], route[1:])}
 
     selected = sites[_as_bool(sites["是否选中"])]
-    fig, ax = plt.subplots(figsize=(12.0, 8.2), constrained_layout=True)
-    image = _dem_image(ax)
-    fig.colorbar(image, ax=ax, fraction=0.032, pad=0.02, label="地面高程 / m")
+    agl_levels = (30.0, 300.0)
+    coverage = {agl: _direct_coverage(origin, services, link, budget, agl)
+                for agl in agl_levels}
 
+    fig, axes = plt.subplots(1, len(agl_levels), figsize=(16.4, 7.2),
+                             constrained_layout=True, sharex=True, sharey=True)
     view = [(node["lon"], node["lat"]) for node in [origin, *services]]
     view += [(float(row["经度"]), float(row["纬度"])) for _, row in sites.iterrows()]
-    _focus(ax, view, margin=0.04)
 
-    for key, leg in legs.items():
-        if key in flown:
-            continue
-        ax.plot([leg["a"]["lon"], leg["b"]["lon"]], [leg["a"]["lat"], leg["b"]["lat"]],
-                color=STATUS_COLORS[DIRECT] if leg["direct"] else STATUS_COLORS["中断"],
-                linewidth=0.9, linestyle="-" if leg["direct"] else "--",
-                alpha=0.35, zorder=3)
-    for key, leg in legs.items():
-        if key not in flown:
-            continue
-        ax.plot([leg["a"]["lon"], leg["b"]["lon"]], [leg["a"]["lat"], leg["b"]["lat"]],
-                color=STATUS_COLORS[DIRECT] if leg["direct"] else STATUS_COLORS["中断"],
-                linewidth=2.1, linestyle="-" if leg["direct"] else "--",
-                alpha=0.95, zorder=5)
+    for ax, agl in zip(np.atleast_1d(axes), agl_levels):
+        lons, lats, covered = coverage[agl]
+        image = _dem_image(ax, alpha=0.55)
+        # 面：先铺"可直连覆盖"（浅青），再铺"直连盲区"（红），后者更醒目
+        # 可直连用蓝、盲区用红：DEM 底图本身是绿—褐，青绿面会和它撞色看不出边界
+        ax.contourf(lons, lats, covered.astype(float), levels=[-0.5, 0.5, 1.5],
+                    colors=[PALETTE[7], PALETTE[0]], alpha=0.32, zorder=2)
+        shadow = np.ma.masked_where(~covered, covered)
+        ax.contourf(lons, lats, shadow.astype(float), levels=[0.5, 1.5],
+                    colors=[PALETTE[7]], alpha=0.22, zorder=2)
 
-    labeled = 0
-    for key in sorted(flown):
-        leg = legs.get(key)
-        if leg is None or leg["direct"] or not leg["station"] or labeled >= 30:
-            continue
-        labeled += 1
-        ax.text((leg["a"]["lon"] + leg["b"]["lon"]) / 2.0,
-                (leg["a"]["lat"] + leg["b"]["lat"]) / 2.0, leg["station"],
-                fontsize=5.6, ha="center", va="center", color=INK["primary"], zorder=6,
-                bbox={"facecolor": "white", "alpha": 0.72, "edgecolor": "none",
-                      "pad": 0.7})
+        for key, leg in legs.items():
+            if key in flown:
+                continue
+            ax.plot([leg["a"]["lon"], leg["b"]["lon"]],
+                    [leg["a"]["lat"], leg["b"]["lat"]],
+                    color=STATUS_COLORS[DIRECT] if leg["direct"] else STATUS_COLORS["中断"],
+                    linewidth=0.8, linestyle="-" if leg["direct"] else "--",
+                    alpha=0.30, zorder=3)
+        for key, leg in legs.items():
+            if key not in flown:
+                continue
+            ax.plot([leg["a"]["lon"], leg["b"]["lon"]],
+                    [leg["a"]["lat"], leg["b"]["lat"]],
+                    color=STATUS_COLORS[DIRECT] if leg["direct"] else STATUS_COLORS["中断"],
+                    linewidth=2.0, linestyle="-" if leg["direct"] else "--",
+                    alpha=0.95, zorder=5)
 
-    if len(sites):
-        # 候选格点动辄数千个：小点、半透明，叠加成「可悬停区域」的灰色阴影
-        ax.scatter(sites["经度"], sites["纬度"], s=7, color=INK["secondary"],
-                   alpha=0.55, linewidths=0, zorder=2, label="候选悬停站")
-    if len(selected):
-        ax.scatter(selected["经度"], selected["纬度"], s=95, marker="^",
-                   color=PALETTE[7], edgecolors="white", linewidths=0.8, zorder=7,
-                   label="选中中继站")
-        for _, row in selected.iterrows():
-            ax.annotate(str(row["站点编号"]), (row["经度"], row["纬度"]),
-                        textcoords="offset points", xytext=(6, -9), fontsize=8,
-                        color=INK["primary"], zorder=8,
-                        bbox={"facecolor": "white", "alpha": 0.72,
-                              "edgecolor": "none", "pad": 0.8})
+        if len(selected):
+            ax.scatter(selected["经度"].astype(float), selected["纬度"].astype(float),
+                       marker="^", s=95, color=PALETTE[7], edgecolors=INK["primary"],
+                       linewidths=1.0, zorder=7, label="选中中继站")
+        ax.scatter([origin["lon"]], [origin["lat"]], marker="*", s=230,
+                   color=PALETTE[0], edgecolors=INK["primary"], linewidths=1.0,
+                   zorder=8, label="调度中心 O01")
+        for node in [origin, *services]:
+            ax.text(node["lon"], node["lat"], node["id"], fontsize=6.2, ha="left",
+                    va="bottom", color=INK["primary"], zorder=8)
+        _focus(ax, view, margin=0.02)
+        ax.set_title(f"运输机离地 {agl:.0f} m 时的直连覆盖"
+                     f"（{100.0 * covered.mean():.0f}% 面积可直连）", fontsize=10)
+        ax.set_xlabel("经度")
 
-    ax.scatter(origin["lon"], origin["lat"], s=110, marker="*", color=PALETTE[1],
-               edgecolors="white", linewidths=0.6, zorder=8, label="O01 / 固定网关 G01")
-    ax.scatter([node["lon"] for node in services], [node["lat"] for node in services],
-               s=22, color=INK["primary"], zorder=5, label="服务区")
-    for node in services:
-        ax.text(node["lon"], node["lat"], node["id"], fontsize=6.5, ha="left",
-                va="bottom", color=INK["primary"], zorder=6)
-
+    np.atleast_1d(axes)[0].set_ylabel("纬度")
+    fig.colorbar(image, ax=list(np.atleast_1d(axes)), fraction=0.022, pad=0.015,
+                 label="地面高程 / m")
     handles = [
-        Line2D([], [], color=STATUS_COLORS[DIRECT], linewidth=2.2,
-               label="方案航段·全程直连（实线）"),
-        Line2D([], [], color=STATUS_COLORS["中断"], linewidth=2.2, linestyle="--",
-               label="方案航段·有直连盲区（虚线，标注保障站）"),
-        Line2D([], [], color=STATUS_COLORS[DIRECT], linewidth=0.9, alpha=0.35,
-               label="其余候选航段·可直连"),
-        Line2D([], [], color=STATUS_COLORS["中断"], linewidth=0.9, alpha=0.35,
-               linestyle="--", label="其余候选航段·有盲区"),
+        Rectangle((0, 0), 1, 1, facecolor=PALETTE[0], alpha=0.32,
+                  label="可直连覆盖（面）"),
+        Rectangle((0, 0), 1, 1, facecolor=PALETTE[7], alpha=0.45,
+                  label="直连盲区（面）"),
+        Line2D([], [], color=STATUS_COLORS[DIRECT], linewidth=2.0,
+               label="方案航段·全程直连"),
+        Line2D([], [], color=STATUS_COLORS["中断"], linewidth=2.0, linestyle="--",
+               label="方案航段·有直连盲区"),
+        Line2D([], [], color=STATUS_COLORS[DIRECT], linewidth=0.8, alpha=0.30,
+               label="其余候选航段"),
     ]
-    _legend(ax, handles, [item.get_label() for item in handles],
-            loc="lower left", fontsize=7.5, ncol=2)
+    _legend(np.atleast_1d(axes)[0], handles,
+            [item.get_label() for item in handles], loc="lower left", fontsize=7.5,
+            ncol=2)
 
-    ax.set_xlabel("经度")
-    ax.set_ylabel("纬度")
-    ax.set_title("通信阴影分析：直连盲区的空间分布与中继站位置")
+    fig.suptitle("通信阴影分析：直连覆盖面的空间分布、盲区走廊与中继站位置"
+                 "（网格 150 m，按附录 3 双向链路判定）", fontsize=11)
     save(fig, "3_2", "通信阴影与直连盲区", formats=("png",))
     plt.close(fig)
 
@@ -427,7 +486,7 @@ def _plot_site_selection(sites: pd.DataFrame, comm: dict) -> None:
         axes[1].set_title("各选中中继站的实际保障负荷")
 
     fig.suptitle("中继选址依据：边际收益与站点负荷", fontsize=12)
-    save(fig, "3_3", "中继选址依据", formats=("png",))
+    save(fig, "3_4", "中继选址依据", formats=("png",))
     plt.close(fig)
 
 
@@ -509,7 +568,7 @@ def _plot_joint_routes(sorties: pd.DataFrame, sites: pd.DataFrame) -> None:
     ax.set_xlabel("经度")
     ax.set_ylabel("纬度")
     ax.set_title("联合调度航线图：运输航线与中继站往返航线")
-    save(fig, "3_4", "联合航线图", formats=("png",))
+    save(fig, "3_5", "联合航线图", formats=("png",))
     plt.close(fig)
 
 
@@ -625,7 +684,7 @@ def _plot_joint_gantt(sorties: pd.DataFrame, relay_sessions: pd.DataFrame) -> No
                      ha="center", color=PALETTE[7], fontsize=8)
 
     fig.suptitle("联合调度甘特图：运输无人机 · 中继机 · 能源组件", fontsize=12)
-    save(fig, "3_5", "联合调度甘特图", formats=("png",))
+    save(fig, "3_6", "联合调度甘特图", formats=("png",))
     plt.close(fig)
 
 
@@ -686,7 +745,7 @@ def _plot_comm_timeline(timeline: pd.DataFrame) -> None:
         "通信状态时间线：{} 个运输架次全程零中断（中断合计 {:.0f} s）".format(
             len(order), outage_total)
     )
-    save(fig, "3_6", "通信状态时间线", formats=("png",))
+    save(fig, "3_7", "通信状态时间线", formats=("png",))
     plt.close(fig)
 
 
@@ -743,8 +802,284 @@ def _joint_point(experiment: pd.DataFrame, log: pd.DataFrame) -> dict:
     }
 
 
+def _plot_tradeoff_scenarios(compare: pd.DataFrame) -> None:
+    """左：多方案平行坐标；右：可行解云 + 各方案落点。
+
+    对应「图 3-7 四指标权衡」。**不同权重下的综合目标值不可横向比较**（尺度是建模选择），
+    所以平行坐标的每一根轴都按该轴自身的 min-max 归一化，并在轴旁标注实际值——比的是
+    指标本身，不是综合分。
+    """
+    axes_spec = [
+        ("加权迟到_s", "加权迟到 / s", True),
+        ("联合完成时间_s", "联合完成时间 / h", False),
+        ("总能耗_kWh", "总能耗 / kWh", False),
+        ("两类架次数", "两类架次数", False),
+    ]
+    frame = compare.copy()
+    frame["两类架次数"] = (frame["运输架次"].astype(float)
+                      + frame["中继架次"].astype(float))
+    if "联合完成时间_s" in frame:
+        frame["_makespan_h"] = frame["联合完成时间_s"].astype(float) / 3600.0
+    axes_spec[1] = ("_makespan_h", "联合完成时间 / h", False)
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.6, 6.2), constrained_layout=True,
+                             gridspec_kw={"width_ratios": [1.15, 1.0]})
+
+    # ---- 左：平行坐标 ----
+    ax = axes[0]
+    positions = np.arange(len(axes_spec))
+    normalized = {}
+    for index, (column, _, _) in enumerate(axes_spec):
+        values = frame[column].astype(float)
+        low, high = float(values.min()), float(values.max())
+        span = high - low if high > low else 1.0
+        normalized[column] = (values - low) / span
+    for row_index, (_, row) in enumerate(frame.iterrows()):
+        series = [normalized[column].iloc[row_index] for column, _, _ in axes_spec]
+        is_base = "问题二基准" in str(row["方案"])
+        ax.plot(positions, series,
+                color=PALETTE[0] if is_base else PALETTE[row_index % 6 + 1],
+                linewidth=2.4 if is_base else 1.8,
+                linestyle="--" if is_base else "-",
+                marker="o", markersize=5,
+                label=str(row["方案"]), zorder=4 if is_base else 3)
+    for index, (column, label, _) in enumerate(axes_spec):
+        values = frame[column].astype(float)
+        ax.scatter([index], [0.0], alpha=0.0)
+        ax.annotate(f"{values.max():.0f}", (index, 1.0), ha="center", va="bottom",
+                    fontsize=8, color=INK["secondary"])
+        ax.annotate(f"{values.min():.0f}", (index, 0.0), ha="center", va="top",
+                    fontsize=8, color=INK["secondary"])
+    ax.set_xticks(positions, [label for _, label, _ in axes_spec], fontsize=9)
+    ax.set_yticks([])
+    ax.set_ylim(-0.09, 1.09)
+    ax.set_title("各方案四指标平行坐标（每根轴各自归一化，标注实际值）", fontsize=10)
+    ax.grid(axis="x", color=INK["grid"], linewidth=0.8)
+    for spine in ("top", "right", "left"):
+        ax.spines[spine].set_visible(False)
+    _legend(ax, loc="upper center", ncol=2, fontsize=7.5, framealpha=0.92)
+
+    # ---- 右：可行解云 + 方案落点 ----
+    ax = axes[1]
+    for _, row in frame.iterrows():
+        is_base = "问题二基准" in str(row["方案"])
+        ax.scatter(float(row["_makespan_h"]), float(row["总能耗_kWh"]),
+                   s=40.0 + 14.0 * float(row["两类架次数"]),
+                   color=PALETTE[0] if is_base else PALETTE[7],
+                   marker="s" if is_base else "D", alpha=0.9,
+                   edgecolors=INK["primary"], linewidths=1.0, zorder=5)
+        ax.annotate(str(row["方案"]),
+                    (float(row["_makespan_h"]), float(row["总能耗_kWh"])),
+                    textcoords="offset points", xytext=(8, 6), fontsize=8,
+                    color=INK["primary"], zorder=6,
+                    bbox={"facecolor": "white", "alpha": 0.8,
+                          "edgecolor": "none", "pad": 1.2})
+    ax.set_xlabel("联合完成时间 / h")
+    ax.set_ylabel("总能耗 / kWh")
+    ax.set_title("各方案在『时间—能耗』平面的位置（点面积 ∝ 两类架次数）",
+                 fontsize=10)
+    _legend(ax, loc="best", fontsize=8, framealpha=0.92)
+    save(fig, "3_12", "四指标权衡", formats=("png",))
+    plt.close(fig)
+
+
+def _plot_leg_profile(leg_cover: pd.DataFrame, sorties: pd.DataFrame) -> None:
+    """图 3-3：一条典型航段的链路剖面。
+
+    取「方案实际飞过、且中继区间占比最高」的 O01 出发航段。上图画地形剖面、计划巡航
+    海拔、网关端点与投送点，并画出直连视线；下图画沿线各点的直连损耗与直连/接入门限。
+    **一条航段上"哪一段直连、从哪一点起必须交给中继"一眼可见**，这是"中继不是可选
+    而是必需品"的直接证据。
+    """
+    from q1_data import load_nodes
+    from q2_evaluator import segment_geometry_between
+    from q3_comms import gateway_position, link_budget
+    from q3_data import load_q3_data
+    from utils.dem_utils import elev_at
+    origin_node, services = load_nodes()
+    node_by_id = {n["id"]: n for n in [origin_node, *services]}
+    q3 = load_q3_data()
+    link = q3["link"]
+    budget = link_budget(link)
+    gateway = gateway_position(origin_node, link)
+
+    flown = set()
+    for order in sorties["服务区访问顺序"]:
+        path = ["O01", *[s for s in str(order).split("->") if s], "O01"]
+        flown |= {f"{a}->{b}" for a, b in zip(path[:-1], path[1:])}
+    cover = leg_cover.copy()
+    cover["_key"] = cover["起节点"].astype(str) + "->" + cover["讫节点"].astype(str)
+    cover["_ratio"] = (cover["中继区间数"].astype(float)
+                       / cover["区间数"].clip(lower=1).astype(float))
+    candidates = cover[(cover["_key"].isin(flown))
+                       & (cover["起节点"].astype(str) == "O01")
+                       & (cover["中继区间数"].astype(float) > 0)]
+    if candidates.empty:
+        candidates = cover[cover["_key"].isin(flown)]
+    if candidates.empty:
+        candidates = cover
+    kwargs = {"ascending": False, "key": lambda s: s.astype(float)}
+    row = candidates.sort_values("_ratio", **kwargs).iloc[0]
+    key = str(row["_key"])
+    start_id, end_id = key.split("->")
+    node_a, node_b = node_by_id[start_id], node_by_id[end_id]
+
+    geometry = segment_geometry_between(node_a, node_b)
+    distance = geometry["distance_m"]
+    cruise = geometry["cruise_alt_m"]
+    n = max(40, int(distance / 30.0) + 1)
+    t = np.linspace(0.0, 1.0, n)
+    lons = node_a["lon"] + (node_b["lon"] - node_a["lon"]) * t
+    lats = node_a["lat"] + (node_b["lat"] - node_a["lat"]) * t
+    ground = np.array([elev_at(lo, la) for lo, la in zip(lons, lats)])
+    along = t * distance / 1000.0
+
+    from q3_comms import path_loss_db
+
+    direct_loss = np.array([path_loss_db((lo, la, cruise), gateway, link)[0]
+                            for lo, la in zip(lons, lats)])
+
+    fig, axes = plt.subplots(2, 1, figsize=(11.6, 7.4), sharex=True,
+                             constrained_layout=True,
+                             gridspec_kw={"height_ratios": [1.2, 1.0]})
+
+    axes[0].fill_between(along, 0.0, ground, color=PALETTE[2], alpha=0.28,
+                         label="地面高程（30 m DEM）")
+    axes[0].plot(along, ground, color=PALETTE[2], linewidth=1.2)
+    axes[0].axhline(cruise, color=PALETTE[0], linewidth=1.8,
+                    label=f"计划巡航海拔 {cruise:.0f} m（沿线最高地形 + 50 m）")
+    axes[0].scatter([0.0], [origin_node["alt"] + link["gateway_agl"]], marker="*",
+                    s=190, color=PALETTE[7], edgecolors=INK["primary"],
+                    linewidths=0.9, zorder=6,
+                    label=f"网关 {start_id} 天线（离地 {link['gateway_agl']:.0f} m）")
+    axes[0].scatter([along[-1]], [node_b["alt"] + 30.0], marker="v", s=95,
+                    color=PALETTE[1], edgecolors=INK["primary"], linewidths=0.9,
+                    zorder=6, label=f"投送点 {end_id}（地面 + 30 m）")
+    axes[0].plot([0.0, along[-1]],
+                 [origin_node["alt"] + link["gateway_agl"], node_b["alt"] + 30.0],
+                 color=INK["secondary"], linewidth=1.0, linestyle=(0, (5, 3)),
+                 label="网关与投送点之间的直连视线")
+    axes[0].set_ylabel("海拔 / m")
+    # 两个步长不是一回事，标题里要分清：航迹采样 30 m（决定采样点个数），
+    # 而每条视线的沿线采样是附录 3 规定的 15 m
+    axes[0].set_title(f"图 3-3 航段 {key} 的通信链路剖面（{distance / 1000.0:.2f} km，"
+                      f"{n} 个航迹采样点 @ 30 m，视线沿线采样 @ 15 m）", fontsize=10.5)
+    _legend(axes[0], loc="upper left", fontsize=7.5, framealpha=0.92)
+
+    axes[1].plot(along, direct_loss, color=PALETTE[0], linewidth=1.7,
+                 label="运输机 → 网关直连损耗")
+    axes[1].axhline(budget["transport_gateway"], color=PALETTE[0], linestyle="--",
+                    linewidth=1.3,
+                    label=f"直连门限 {budget['transport_gateway']:.0f} dB")
+    axes[1].axhline(budget["transport_relay"], color=PALETTE[7], linestyle="--",
+                    linewidth=1.3,
+                    label=f"中继接入门限 {budget['transport_relay']:.0f} dB")
+    broke = direct_loss > budget["transport_gateway"]
+    if broke.any():
+        axes[1].axvspan(along[broke][0], along[broke][-1], color=PALETTE[7],
+                        alpha=0.12)
+        axes[1].annotate("直连失效段：必须由中继接管",
+                         ((along[broke][0] + along[broke][-1]) / 2.0,
+                          float(np.nanmax(direct_loss)) * 0.99),
+                         ha="center", va="top", fontsize=8.5, color=INK["primary"],
+                         bbox={"facecolor": "white", "alpha": 0.85,
+                               "edgecolor": "none", "pad": 1.5})
+    axes[1].set_xlabel("沿线水平距离 / km")
+    axes[1].set_ylabel("传播损耗 / dB")
+    _legend(axes[1], loc="lower right", fontsize=7.5, framealpha=0.92)
+    save(fig, "3_3", "航段链路剖面", formats=("png",))
+    plt.close(fig)
+
+
+def _plot_convergence(log: pd.DataFrame) -> None:
+    """图 3-11：ALNS 搜索收敛、破坏算子权重自适应与各指标演化（照问题二图 2-4 改写）。
+
+    左图区分"当前解"与"历史最优解"，并标注历史最优出现的位置；中图画各破坏算子的权重
+    自适应演化；右图画各指标相对其最终值的演化，用于说明收敛来自哪一维的改善。
+    """
+    if log.empty or "迭代" not in log:
+        return
+    iteration = log["迭代"].astype(float)
+
+    fig, axes = plt.subplots(1, 3, figsize=(15.2, 4.8), constrained_layout=True)
+
+    axes[0].plot(iteration, log["当前目标"].astype(float), color=PALETTE[0],
+                 linewidth=1.2, alpha=0.75, label="当前解目标值")
+    axes[0].plot(iteration, log["历史最优"].astype(float), color=PALETTE[7],
+                 linewidth=2.2, label="历史最优目标值")
+    best_index = int(log["历史最优"].astype(float).idxmin())
+    axes[0].scatter([iteration.iloc[best_index]],
+                    [float(log["历史最优"].iloc[best_index])], marker="*", s=170,
+                    color=PALETTE[7], edgecolors=INK["primary"], linewidths=0.9,
+                    zorder=6, label="历史最优")
+    axes[0].annotate(f"{float(log['历史最优'].iloc[best_index]):.4f}\n"
+                     f"（第 {int(iteration.iloc[best_index])} 次）",
+                     (float(iteration.iloc[best_index]),
+                      float(log["历史最优"].iloc[best_index])),
+                     textcoords="offset points", xytext=(10, -6), fontsize=8,
+                     color=INK["primary"],
+                     bbox={"facecolor": "white", "alpha": 0.85,
+                           "edgecolor": "none", "pad": 1.4})
+    axes[0].set_xlabel("迭代次数")
+    axes[0].set_ylabel("综合目标值")
+    axes[0].set_title("收敛过程", fontsize=10)
+    _legend(axes[0], loc="upper right", fontsize=7.5, framealpha=0.92)
+
+    weight_columns = [column for column in log.columns
+                      if str(column).startswith("权重_")]
+    if weight_columns:
+        for index, column in enumerate(weight_columns):
+            axes[1].plot(iteration, log[column].astype(float),
+                         color=PALETTE[index % len(PALETTE)], linewidth=1.5,
+                         label=str(column).replace("权重_", ""))
+        axes[1].set_yscale("log")
+        axes[1].set_xlabel("迭代次数")
+        axes[1].set_ylabel("算子权重（对数轴）")
+        axes[1].set_title("破坏算子权重自适应演化", fontsize=10)
+        _legend(axes[1], loc="upper right", fontsize=7.5, ncol=2, framealpha=0.92)
+
+    indicator_specs = [
+        ("最优_及时性_s", "加权迟到 / s", PALETTE[1]),
+        ("最优_完工时间_s", "联合完成时间 / s", PALETTE[0]),
+        ("最优_总能耗_kWh", "总能耗 / kWh", PALETTE[2]),
+        ("最优_架次数", "运输架次数", PALETTE[3]),
+    ]
+    present = [(column, label, color) for column, label, color in indicator_specs
+               if column in log.columns]
+    for column, label, color in present:
+        values = log[column].astype(float)
+        final = float(values.iloc[-1])
+        scale = final if abs(final) > 1e-9 else 1.0
+        axes[2].plot(iteration, values / scale, color=color, linewidth=1.5,
+                     label=label)
+    axes[2].axhline(1.0, color=INK["grid"], linewidth=1.0, linestyle=":")
+    axes[2].set_xlabel("迭代次数")
+    axes[2].set_ylabel("相对最终值的比例")
+    axes[2].set_title("各指标相对最终值的演化", fontsize=10)
+    if present:
+        labels = [label for _, label, _ in present]
+        handles = [plt.Line2D([], [], color=color, linewidth=1.5) for _, _, color in present]
+        axes[2].legend(handles, labels, loc="upper right", fontsize=7.5,
+                       framealpha=0.92)
+
+    save(fig, "3_11", "ALNS搜索收敛与算子演化", formats=("png",))
+    plt.close(fig)
+
+
 def _plot_tradeoff(log: pd.DataFrame, experiment: pd.DataFrame) -> None:
-    """四指标权衡：联合完成时间 vs 总能耗，点面积=架次总数，颜色=及时性。"""
+    """四指标权衡：联合完成时间 vs 总能耗，点面积=架次总数，颜色=及时性。
+
+    若已由 ``q3_run.py --weights-sweep`` 产出 ``q3_scenario_compare.csv``，则改画
+    多方案对比版（平行坐标 + 方案落点）；没有该表时退回单方案版。
+    """
+    try:
+        compare = _read_csv("q3_scenario_compare.csv")
+    except FileNotFoundError:
+        compare = None
+    if compare is not None and len(compare) > 1:
+        _plot_tradeoff_scenarios(compare)
+        return
+
     baseline = _read_csv("q2_experiment_main.csv",
                          hint="请先运行 code/q2_plot.py 生成问题二主结果表。")
     q2_row = baseline.iloc[0]
@@ -822,7 +1157,7 @@ def _plot_tradeoff(log: pd.DataFrame, experiment: pd.DataFrame) -> None:
     ax.set_ylabel("总能耗 / kWh")
     ax.set_title("四指标权衡：通信保障的代价（点面积 ∝ 两类架次总数）")
     _legend(ax, loc="upper left", fontsize=8, framealpha=0.92)
-    save(fig, "3_7", "四指标权衡", formats=("png",))
+    save(fig, "3_12", "四指标权衡", formats=("png",))
     plt.close(fig)
 
 
@@ -967,13 +1302,13 @@ def _continuity_checks(sites: pd.DataFrame, sorties: pd.DataFrame,
     leg_ok = True
     missing_legs = []
     if feasible_legs:
-        for _, group in timeline.assign(
-            _s=timeline["架次编号"].astype(str).str.strip()
-        ).groupby("_s"):
-            ordered = group.sort_values("区间起_s")
-            nodes = ordered["航段起点"].astype(str).str.strip().tolist()
-            nodes += [ordered["航段终点"].astype(str).str.strip().tolist()[-1]]
-            for first, second in zip(nodes[:-1], nodes[1:]):
+        # 航段必须从**运输路线**取，不能按时间线相邻行反推：一条航段现在会被划成
+        # 「直连—中继—直连」多条区间行，逐行反推会推出 A->A 这类根本不存在的航段。
+        for _, row in sorties.iterrows():
+            route = ["O01"]
+            route += [item for item in str(row["服务区访问顺序"]).split("->") if item]
+            route.append("O01")
+            for first, second in zip(route[:-1], route[1:]):
                 key = "{}->{}".format(first, second)
                 if key not in feasible_legs:
                     leg_ok = False
@@ -1084,11 +1419,484 @@ def _plot_feasibility(sites: pd.DataFrame, sorties: pd.DataFrame,
         sum(1 for item in checks if item["是否通过"]), len(checks)))
 
     fig.suptitle("可行性与通信连续性检验", fontsize=12)
-    save(fig, "3_8", "可行性与通信连续性检验", formats=("png",))
+    save(fig, "3_13", "可行性与通信连续性检验", formats=("png",))
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------- 图 3-8 逐箱送达
+
+
+def _plot_deliveries(sorties: pd.DataFrame, deliveries: pd.DataFrame) -> None:
+    """逐箱送达时刻：80 个货箱逐行排列，横轴送达时刻，连线指向各自时限。
+
+    问题二图 2-7 的第三问版。纵轴由「服务区」改成**逐箱**（按送达时刻升序），
+    于是既能一眼看出整体节奏，也能逐箱核对：连线向右表示提前余量，向左表示迟到；
+    ``t_first`` 非空的箱子在硬时限处加三角标记；医疗物资换用菱形标记。
+
+    结果表里没有「箱—架次」对应关系，``sorties`` 只用来在顶部铺一条架次飞行时段带，
+    便于判断某个送达时刻落在哪段架次窗口内。
+    """
+    frame = deliveries.copy()
+    frame["_deadline"] = frame["t_first"].fillna(frame["t_expect"]).astype(float)
+    if frame["_deadline"].isna().any():
+        raise ValueError("q3_deliveries.csv 中 t_first 与 t_expect 同时为空，无法定位时限。")
+    frame = frame.sort_values(["delivery_time_s", "box_id"]).reset_index(drop=True)
+    frame["_y"] = np.arange(len(frame), dtype=float)
+    frame["_medical"] = frame["type"].astype(str).str.strip() == "医疗物资"
+    frame["_hard"] = frame["t_first"].notna()
+    frame["_late"] = frame["delivery_time_s"].astype(float) > frame["_deadline"] + 1e-9
+
+    right = max(float(frame["_deadline"].max()),
+                float(frame["delivery_time_s"].max()))
+
+    fig, ax = plt.subplots(figsize=(11.0, 10.2), constrained_layout=True)
+
+    # 顶部架次时段带：全部架次叠在一条带上，颜色更深处即并发更密
+    for _, row in sorties.iterrows():
+        ax.barh(-2.0, max(float(row["结束时刻_s"]) - float(row["开始时刻_s"]), 0.0),
+                left=float(row["开始时刻_s"]), height=1.2, color=INK["secondary"],
+                alpha=0.16, zorder=2)
+    ax.text(0.0, -3.4, "运输架次飞行时段（{} 架次，重叠处更深）".format(len(sorties)),
+            fontsize=7.5, color=INK["secondary"], va="center")
+
+    for _, row in frame.iterrows():
+        ax.plot([row["delivery_time_s"], row["_deadline"]], [row["_y"], row["_y"]],
+                color=PALETTE[7] if row["_late"] else PALETTE[2],
+                linewidth=0.7, alpha=0.62, zorder=3)
+
+    for mask, marker, size, color in (
+        (~frame["_medical"], "o", 26.0, PALETTE[0]),
+        (frame["_medical"], "D", 28.0, PALETTE[1]),
+    ):
+        ax.scatter(frame.loc[mask, "delivery_time_s"], frame.loc[mask, "_y"],
+                   marker=marker, s=size, color=color, edgecolors="white",
+                   linewidths=0.35, zorder=5)
+    hard = frame[frame["_hard"]]
+    ax.scatter(hard["_deadline"], hard["_y"], marker="^", s=34.0, color=PALETTE[7],
+               edgecolors="white", linewidths=0.3, zorder=6)
+    # 迟到箱直接标箱号：一屏之内就能定位到具体哪几箱，不用回查表格
+    for _, row in frame[frame["_late"]].iterrows():
+        ax.annotate(str(row["box_id"]), (row["delivery_time_s"], row["_y"]),
+                    textcoords="offset points", xytext=(7, 0), fontsize=6.5,
+                    color=PALETTE[7], va="center", zorder=7,
+                    bbox={"facecolor": "white", "alpha": 0.78, "edgecolor": "none",
+                          "pad": 0.6})
+
+    ax.set_yticks(frame["_y"], frame["box_id"], fontsize=4.8)
+    ax.set_ylim(len(frame) - 0.5, -4.3)
+    ax.set_xlim(0.0, right * 1.06)
+    ax.grid(axis="y", linewidth=0.3, alpha=0.6)
+    ax.set_xlabel("送达时刻 / s")
+    ax.set_ylabel("货箱（按送达时刻升序）")
+    ax.set_title("逐箱送达时刻：共 {} 箱，{} 箱迟到（{} 箱超过硬时限）".format(
+        len(frame), int(frame["_late"].sum()),
+        int((frame["_late"] & frame["_hard"]).sum())))
+
+    handles = [
+        Line2D([], [], marker="o", linestyle="", color=PALETTE[0], label="其他货箱"),
+        Line2D([], [], marker="D", linestyle="", color=PALETTE[1], label="医疗物资"),
+        Line2D([], [], color=PALETTE[2], linewidth=1.4, label="提前余量（连线向右）"),
+        Line2D([], [], color=PALETTE[7], linewidth=1.4, label="迟到方向（连线向左）"),
+        Line2D([], [], marker="^", linestyle="", color=PALETTE[7],
+               label="硬时限 $t_{first}$"),
+        Rectangle((0, 0), 1, 1, color=INK["secondary"], alpha=0.16, label="运输架次时段"),
+    ]
+    _legend(ax, handles, [item.get_label() for item in handles],
+            loc="upper right", ncol=2, fontsize=8)
+    save(fig, "3_8", "逐箱送达时刻", formats=("png",))
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------- 图 3-9
+
+
+def _plot_relay_soc(sessions: pd.DataFrame, sites: pd.DataFrame) -> None:
+    """中继能源组件 SOC 轨迹：任务段近似线性下降，充电段两阶段回升。
+
+    对应问题二图 2-8，但对象换成**中继能源组件**。结果表只记录架次结束时的 SOC，
+    所以任务段按「出发满电 100% → 返航 SOC」线性近似；返回后的充电按附录的两阶段
+    模型画：SOC < 90% 为快充、≥ 90% 为慢充，总时长取该行的 ``充电时间_s``。
+    同一组件多次架次连成一条轨迹，中途待命段保持满电。
+
+    ``sites`` 只用于在标题里标注选中站数量与被保障的站点数，不参与画线。
+    """
+    relay_data = load_q3_data()["relay"]
+    relay_config = relay_data["type"]
+    relay_type = str(relay_config["id"])
+    battery_config = relay_data["batteries"].get(relay_type)
+    if battery_config is None:
+        battery_config = next(iter(relay_data["batteries"].values()), {})
+    full_charge = float(battery_config.get("full_charge_time_s", 0.0))
+    soc_min = 100.0 * float(relay_config["soc_min"])
+    selected = sites[_as_bool(sites["是否选中"])]
+
+    frame = sessions.copy()
+    frame["_component"] = frame["能源组件编号"].astype(str).str.strip()
+    frame = frame.sort_values(["_component", "出发时刻_s"]).reset_index(drop=True)
+    components = sorted(frame["_component"].unique())
+    x_right = max(float((frame["返回时刻_s"] + frame["充电时间_s"]).max()), 1.0)
+    fig, ax = plt.subplots(figsize=(11.0, 5.8), constrained_layout=True)
+
+    session_index = 0
+    for index, (component, group) in enumerate(frame.groupby("_component", sort=True)):
+        times: list[float] = []
+        socs: list[float] = []
+        for _, row in group.iterrows():
+            depart = float(row["出发时刻_s"])
+            back = float(row["返回时刻_s"])
+            return_soc = float(row["返航SOC_%"]) / 100.0
+            total = max(float(row["充电时间_s"]), 0.0)
+            fast = (min(full_charge * 0.65 * (0.90 - return_soc) / 0.90, total)
+                    if return_soc < 0.90 else 0.0)
+            times += [depart, back]
+            socs += [100.0, return_soc * 100.0]
+            if return_soc < 0.90:
+                times.append(back + fast)
+                socs.append(90.0)
+            times.append(back + total)
+            socs.append(100.0)
+        ax.plot(times, socs, color=COMPONENT_COLORS[index % len(COMPONENT_COLORS)],
+                linewidth=1.4, marker="o", markersize=2.6, markerfacecolor="white",
+                label=component, zorder=4)
+        # 在站服务段中点直接标出保障站，避免再靠颜色辨认架次；
+        # 相邻架次的标注上下错开，两块牌子才不会挤在一起
+        for _, row in group.iterrows():
+            start = float(row["服务开始_s"])
+            end = float(row["服务结束_s"])
+            depart = float(row["出发时刻_s"])
+            span = max(float(row["返回时刻_s"]) - depart, 1e-9)
+            soc_mid = 100.0 - (100.0 - float(row["返航SOC_%"])) * (
+                (start + end) / 2.0 - depart) / span
+            ax.annotate(str(row["站点编号"]), ((start + end) / 2.0, soc_mid),
+                        textcoords="offset points",
+                        xytext=(6, 6) if session_index % 2 == 0 else (6, -14),
+                        fontsize=6.5, color=INK["primary"], zorder=6,
+                        bbox={"facecolor": "white", "alpha": 0.72,
+                              "edgecolor": "none", "pad": 0.8})
+            session_index += 1
+
+    ax.axhline(soc_min, color=PALETTE[7], linestyle="--", linewidth=1.0, zorder=3)
+    ax.axhline(90.0, color=INK["secondary"], linestyle=":", linewidth=1.0, zorder=3)
+
+    ax.set_xlabel("时间 / s")
+    ax.set_ylabel("能源组件 SOC / %")
+    ax.set_xlim(0.0, x_right * 1.04)
+    ax.set_ylim(0.0, 105.0)
+    ax.set_title(
+        "中继能源组件 SOC 轨迹：{} 次架次 / {} 组组件，保障 {} 座选中站"
+        "（任务段按能耗线性近似）".format(
+            len(frame), len(components), len(selected)))
+    # 两条门槛线并入图例：线旁的空白处都已被轨迹占用，直接标字会压住曲线
+    handles = [
+        Line2D([], [], color=COMPONENT_COLORS[index % len(COMPONENT_COLORS)],
+               marker="o", markerfacecolor="white", markersize=4.0, linewidth=1.4,
+               label=component)
+        for index, component in enumerate(components)
+    ]
+    handles += [
+        Line2D([], [], color=PALETTE[7], linestyle="--", linewidth=1.2,
+               label="返航下限 {:.0f}%".format(soc_min)),
+        Line2D([], [], color=INK["secondary"], linestyle=":", linewidth=1.2,
+               label="快充 / 慢充分界 90%"),
+    ]
+    _legend(ax, handles, [item.get_label() for item in handles],
+            loc="lower right", ncol=3, fontsize=8)
+    save(fig, "3_9", "中继能源组件SOC轨迹", formats=("png",))
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------- 图 3-10
+
+
+def _resource_horizon(sorties: pd.DataFrame,
+                      relay_sessions: pd.DataFrame) -> float:
+    """各类资源的最晚释放时刻（含充电/换电），用作占比统计的共同视界。"""
+    ends = [float((sorties["结束时刻_s"] + sorties["充电时间_s"]).max()),
+            float((sorties["结束时刻_s"] + sorties["换电时间_s"]).max())]
+    if len(relay_sessions):
+        ends.append(float((relay_sessions["返回时刻_s"]
+                           + relay_sessions["充电时间_s"]).max()))
+    return max(ends)
+
+
+def _stacked_share(axis, frame: pd.DataFrame, horizon: float, title: str,
+                   xlabel: str, ylabel: str) -> None:
+    """把「占用 / 充电 / 空闲」时长堆叠成占比横条，并配一张小图例。"""
+    percent = frame.div(horizon).mul(100.0)
+    percent.plot.barh(stacked=True, ax=axis, legend=False,
+                      color=[RESOURCE_COLORS[column] for column in percent.columns])
+    axis.set_xlim(0.0, 100.0)
+    axis.set_xlabel(xlabel)
+    # pandas 会把索引名当纵轴标签（resource / 电池编号），统一改成中文资源名
+    axis.set_ylabel(ylabel)
+    axis.set_title(title, fontsize=10)
+    axis.invert_yaxis()
+    axis.tick_params(axis="y", labelsize=7.5)
+    handles = [Rectangle((0, 0), 1, 1, color=RESOURCE_COLORS[column])
+               for column in percent.columns]
+    _legend(axis, handles, list(percent.columns), loc="lower right", ncol=2,
+            fontsize=6.8)
+
+
+def _plot_resource_occupancy(sorties: pd.DataFrame, relay_sessions: pd.DataFrame,
+                             sites: pd.DataFrame) -> None:
+    """四类资源的占用—充电—空闲画像：运输无人机 / 共享电池 / 中继机 / 能源组件。
+
+    对应问题二图 2-10，问题三的资源扩成四类。横轴视界取**所有资源的最晚释放时刻**
+    （含充电），比联合完工时间略长，这样各资源的空闲占比都非负、可横向比较。
+
+    运输无人机的飞行段按航段几何重算（航路固定，与调度无关）；准备、装箱、交接三段
+    合并为「地面作业」——结果表未记录逐架次的装箱数，无法再细分。底部一格画任意时刻
+    的在飞/充电并发量与库存上限对照（运输类走左轴、中继类走右轴）。
+
+    ``sites`` 只用于标题里的选中站数量标注。
+    """
+    from q2_data import load_problem_data  # noqa: PLC0415  （读资源清单，较重，按需导入）
+    from q2_evaluator import segment_geometry_between  # noqa: PLC0415
+
+    data = load_problem_data()
+    nodes = {node["id"]: node for node in [data["origin"], *data["services"]]}
+    transport_count = len(data["resources"]["vehicles"])
+    battery_count = sum(int(item["count"])
+                        for item in data["resources"]["batteries"].values())
+
+    relay_data = load_q3_data()["relay"]
+    relay_config = relay_data["type"]
+    relay_type = str(relay_config["id"])
+    component_count = int(relay_data["batteries"].get(
+        relay_type, next(iter(relay_data["batteries"].values()), {})).get("count", 0))
+    relay_count = len(relay_data["vehicles"])
+    turn_time = float(relay_config["t_turn"])
+    selected = sites[_as_bool(sites["是否选中"])]
+
+    transport = sorties.copy()
+    transport["_task"] = transport["结束时刻_s"] - transport["开始时刻_s"]
+    transport["_release"] = transport["结束时刻_s"] + transport["充电时间_s"]
+    if len(relay_sessions):
+        relay = relay_sessions.copy()
+        relay["_task"] = relay["返回时刻_s"] - relay["出发时刻_s"]
+        relay["_release"] = relay["返回时刻_s"] + relay["充电时间_s"]
+    else:
+        relay = relay_sessions.copy()
+    horizon = max(_resource_horizon(sorties, relay_sessions), 1.0)
+
+    # --- 运输无人机：飞行 / 地面作业 / 换电 / 空闲 ---
+    uav_rows = []
+    for _, row in transport.iterrows():
+        uav = data["uav_types"][str(row["机型"]).strip()]
+        route = ["O01"]
+        route += [item for item in str(row["服务区访问顺序"]).split("->") if item]
+        route.append("O01")
+        flight = 0.0
+        for first, second in zip(route[:-1], route[1:]):
+            geometry = segment_geometry_between(nodes[first], nodes[second])
+            flight += segment_time(uav, geometry["distance_m"], geometry["climb_m"],
+                                   geometry["descent_m"])
+        flight = min(flight, float(row["_task"]))
+        uav_rows.append({"resource": str(row["无人机编号"]).strip(),
+                         "地面作业": float(row["_task"]) - flight, "飞行": flight,
+                         "换电": float(row["换电时间_s"])})
+    uav_frame = pd.DataFrame(uav_rows).groupby("resource", sort=True).sum()
+    uav_frame["空闲"] = (horizon - uav_frame.sum(axis=1)).clip(lower=0.0)
+
+    # --- 运输共享电池：任务占用 / 充电 / 待命 ---
+    battery_frame = transport.groupby("电池编号", sort=True).agg(
+        任务占用=("_task", "sum"), 充电=("充电时间_s", "sum"))
+    battery_frame["待命"] = (horizon - battery_frame.sum(axis=1)).clip(lower=0.0)
+
+    # --- 中继机：任务占用 / 换电周转 / 空闲 ---
+    relay_rows = []
+    for uav, group in relay.groupby(relay["中继机编号"].astype(str).str.strip(),
+                                    sort=True):
+        relay_rows.append({"resource": uav, "任务占用": float(group["_task"].sum()),
+                           "换电周转": turn_time * max(len(group) - 1, 0)})
+    relay_frame = (pd.DataFrame(relay_rows).set_index("resource")
+                   if relay_rows else pd.DataFrame(columns=["任务占用", "换电周转"]))
+    relay_frame["空闲"] = (horizon - relay_frame.sum(axis=1)).clip(lower=0.0)
+
+    # --- 中继能源组件：任务占用 / 充电 / 待命 ---
+    component_rows = []
+    for component, group in relay.groupby(
+            relay["能源组件编号"].astype(str).str.strip(), sort=True):
+        component_rows.append({"resource": component,
+                               "任务占用": float(group["_task"].sum()),
+                               "充电": float(group["充电时间_s"].sum())})
+    component_frame = (pd.DataFrame(component_rows).set_index("resource")
+                       if component_rows
+                       else pd.DataFrame(columns=["任务占用", "充电"]))
+    component_frame["待命"] = (horizon - component_frame.sum(axis=1)).clip(lower=0.0)
+
+    fig = plt.figure(figsize=(15.4, 9.4), constrained_layout=True)
+    grid = fig.add_gridspec(2, 4, height_ratios=[1.0, 1.05])
+    panels = [
+        (grid[0, 0], uav_frame, "运输无人机", "运输无人机占用占比（{} 架）".format(
+            transport_count)),
+        (grid[0, 1], battery_frame, "共享电池", "运输共享电池占比（库存 {} 组）".format(
+            battery_count)),
+        (grid[0, 2], relay_frame, "中继机", "中继机占用占比（{} 架）".format(
+            relay_count)),
+        (grid[0, 3], component_frame, "能源组件", "中继能源组件占比（库存 {} 组）".format(
+            component_count)),
+    ]
+    for position, (spec, frame, ylabel, title) in enumerate(panels):
+        axis = fig.add_subplot(spec)
+        if not len(frame):
+            _note_empty(axis, "结果表中没有该类资源")
+            axis.set_title(title, fontsize=10)
+            continue
+        _stacked_share(axis, frame, horizon, title,
+                       "占比 / %" if position else "占比 / %（视界 {:.0f} s）".format(horizon),
+                       ylabel)
+
+    # --- 并发占用与库存上限 ---
+    axis = fig.add_subplot(grid[1, :])
+    moments = {0.0, horizon}
+    moments |= {float(value) for value in transport["开始时刻_s"]}
+    moments |= {float(value) for value in transport["结束时刻_s"]}
+    moments |= {float(value) for value in transport["_release"]}
+    if len(relay):
+        moments |= {float(value) for value in relay["出发时刻_s"]}
+        moments |= {float(value) for value in relay["返回时刻_s"]}
+        moments |= {float(value) for value in relay["_release"]}
+    moments = sorted(moments)
+
+    def count(frame, start_column: str, end_column: str) -> list[int]:
+        if not len(frame):
+            return [0] * len(moments)
+        starts = frame[start_column].to_numpy(dtype=float)
+        ends = frame[end_column].to_numpy(dtype=float)
+        return [int(((starts <= moment) & (ends > moment)).sum())
+                for moment in moments]
+
+    transport_flight = count(transport, "开始时刻_s", "结束时刻_s")
+    transport_charge = count(transport, "结束时刻_s", "_release")
+    relay_flight = count(relay, "出发时刻_s", "返回时刻_s")
+    relay_charge = count(relay, "返回时刻_s", "_release")
+
+    # 中继类并发量小、库存也小，单独走右轴：曲线与它自己的上限线同一刻度，
+    # 才能一眼看出「贴着上限跑」还是「留有余量」
+    twin = axis.twinx()
+    for target, values, color, label in (
+        (axis, transport_flight, PALETTE[0], "在飞运输无人机"),
+        (axis, transport_charge, PALETTE[1], "充电中运输电池"),
+        (twin, relay_flight, RELAY_COLOR, "在飞中继机"),
+        (twin, relay_charge, PALETTE[2], "充电中能源组件"),
+    ):
+        target.step(moments, values, where="post", color=color, linewidth=1.8,
+                    label=label, zorder=4)
+    for target, limit, color, label, style in (
+        (axis, transport_count, PALETTE[0], "运输无人机库存 {}".format(transport_count), (0, (5, 2))),
+        (axis, battery_count, PALETTE[1], "运输电池库存 {}".format(battery_count), (0, (1, 2))),
+        (twin, relay_count, RELAY_COLOR, "中继机库存 {}".format(relay_count), (0, (5, 2))),
+        (twin, component_count, PALETTE[2], "能源组件库存 {}".format(component_count), (0, (1, 2))),
+    ):
+        target.axhline(limit, color=color, linestyle=style, linewidth=1.1, alpha=0.85,
+                       label=label, zorder=3)
+
+    axis.set_ylim(0.0, max(transport_count, battery_count) * 1.42)
+    twin.set_ylim(0.0, max(relay_count, component_count) * 1.42)
+    twin.grid(False)
+    axis.set_xlim(0.0, horizon * 1.01)
+    axis.set_xlabel("时间 / s")
+    axis.set_ylabel("运输类并发量 / 架（组）")
+    twin.set_ylabel("中继类并发量 / 架（组）")
+    axis.set_title(
+        "任意时刻并发占用与库存上限对照（视界 {:.0f} s = 全部资源最晚释放时刻，"
+        "0 值段即库存有余量；左轴运输类，右轴中继类）".format(horizon), fontsize=10)
+    handles, labels = axis.get_legend_handles_labels()
+    twin_handles, twin_labels = twin.get_legend_handles_labels()
+    _legend(axis, handles + twin_handles, labels + twin_labels,
+            loc="upper center", ncol=4, fontsize=7.5, framealpha=0.95)
+
+    fig.suptitle(
+        "资源可行性占用画像：四类资源的占用—充电—空闲与并发上限对照"
+        "（中继侧选中 {} 座站）".format(len(selected)), fontsize=12)
+    save(fig, "3_10", "资源可行性占用画像", formats=("png",))
     plt.close(fig)
 
 
 # ---------------------------------------------------------------- 调度
+
+
+def _plot_roadmap() -> None:
+    """图 3-0：问题三技术路线总览（仿问题二图 2-0 的框图风格）。
+
+    与问题二最大的结构差别是**多出一个通信物理层**：链路预算与视线判定是一次性预计算，
+    与时间无关（附录 2 把巡航海拔定为「该航段最高地形 + 50 m」，轨迹是静态直线），
+    所以「哪座站能覆盖哪条航段」可以事先算成矩阵，时间维只剩「哪架运输机何时走哪条
+    航段」。三层由此定形：链路层（几何，一次）→ 空间层（选址，一次）→ 时间层（每次
+    解码都跑，是搜索的评价核心）。
+    """
+    fig, ax = plt.subplots(figsize=(11.2, 10.4))
+    ax.set_xlim(0, 11.2)
+    ax.set_ylim(0, 10.4)
+    ax.axis("off")
+
+    ink = "#222222"
+    fill = "#d5e8dc"
+    flow = "#2a8a8a"
+
+    def stage(y, label):
+        ax.add_patch(Rectangle((0.35, y), 10.50, 1.00, facecolor="none",
+                               edgecolor=ink, linewidth=1.4, linestyle=(0, (7, 4))))
+        ax.text(0.58, y + 1.00 - 0.14, label, ha="left", va="top",
+                fontsize=8.6, color=ink, linespacing=1.4)
+
+    def chips(y, items, fontsize=7.6, face=fill):
+        # 左栏留给阶段标签：标签是两行中文，必须整段落在 2.75 之前，否则会压到小框上
+        left, right, gap = 2.75, 10.70, 0.10
+        width = (right - left - gap * (len(items) - 1)) / len(items)
+        for index, text in enumerate(items):
+            x = left + index * (width + gap)
+            ax.add_patch(Rectangle((x, y), width, 0.50, facecolor=face, edgecolor="none"))
+            ax.text(x + width / 2, y + 0.25, text, ha="center", va="center",
+                    fontsize=fontsize, color=ink, linespacing=1.3)
+
+    def down(y_from, y_to):
+        ax.annotate("", xy=(4.90, y_to), xytext=(4.90, y_from),
+                    arrowprops=dict(arrowstyle="-|>", color=flow,
+                                    linewidth=3.0, mutation_scale=24))
+
+    rows = [
+        ("数据输入", ["运输机与货箱数据", "中继机参数（附录 2）",
+                      "链路参数（附录 3）", "30 m 数字高程模型"]),
+        ("链路层\n通信物理量（一次预计算）",
+         ["链路预算与三类门限", "直连 / 接入 / 回传半径",
+          "15 m 步长视线判定", "逐航段盲区与候选站"]),
+        ("空间层\n中继站选址（贪心覆盖）",
+         ["候选悬停网格（离地 300 m）", "回传链路可用性筛除",
+          "盲区航段与投送点接入覆盖", "按边际收益定站数"]),
+        ("时间层\n联合解码（单趟交错）",
+         ["运输：排序＋机与电池分配", "中继：覆盖 / 前伸 / 延长",
+          "排不上则本架次整体后移", "架次周转与组件充电"]),
+        ("方案评价\n与筛选",
+         ["硬约束检查", "零中断校验（100 /h、5 /5 min）",
+          "六指标联合目标", "退火接受＋自适应权重"]),
+    ]
+
+    y = 9.05
+    for label, items in rows:
+        stage(y, label)
+        chips(y + 0.26, items)
+        down(y, y - 0.30)
+        y -= 1.32
+
+    stage(y, "输出")
+    ax.add_patch(Rectangle((2.75, y + 0.26), 5.45, 0.50,
+                           facecolor="#f6d9a8", edgecolor="none"))
+    ax.text(5.47, y + 0.51, "推荐联合调度方案：运输架次 · 中继架次 · 逐箱送达 · 通信时间线",
+            ha="center", va="center", fontsize=7.8, color=ink)
+    ax.annotate("", xy=(9.20, y + 0.51), xytext=(8.25, y + 0.51),
+                arrowprops=dict(arrowstyle="-|>", color="#5b8c5a",
+                                linewidth=1.8, mutation_scale=16))
+    ax.add_patch(Rectangle((9.25, y + 0.20), 1.40, 0.62, facecolor="none",
+                           edgecolor="#2a7f8f", linewidth=1.4))
+    ax.text(9.95, y + 0.51, "独立可行性\n与通信连续性\n复核（11 项）", ha="center",
+            va="center", fontsize=7.0, color=ink, linespacing=1.35)
+
+    ax.set_title("问题三技术路线：通信约束下的运输与中继联合调度", pad=10, fontsize=13)
+    save(fig, "3_0", "问题三技术路线", formats=("png",))
+    plt.close(fig)
 
 
 def main() -> None:
@@ -1098,6 +1906,7 @@ def main() -> None:
     sites = _read_csv("q3_sites.csv")
     leg_cover = _read_csv("q3_leg_cover.csv")
     sorties = _read_csv("q3_sorties.csv")
+    deliveries = _read_csv("q3_deliveries.csv")
     relay_sessions = _read_csv("q3_relay_sessions.csv")
     timeline = _read_csv("q3_comm_timeline.csv")
     log = _read_csv("q3_alns_log.csv")
@@ -1106,12 +1915,18 @@ def main() -> None:
 
     logger.info("开始生成问题三图表")
 
+    _plot_roadmap()
     _plot_link_budget()
     _plot_shadow(leg_cover, sorties, sites)
+    _plot_leg_profile(leg_cover, sorties)
     _plot_site_selection(sites, comm)
     _plot_joint_routes(sorties, sites)
     _plot_joint_gantt(sorties, relay_sessions)
     _plot_comm_timeline(timeline)
+    _plot_deliveries(sorties, deliveries)
+    _plot_relay_soc(relay_sessions, sites)
+    _plot_resource_occupancy(sorties, relay_sessions, sites)
+    _plot_convergence(log)
     _plot_tradeoff(log, experiment)
     _plot_feasibility(sites, sorties, relay_sessions, timeline, comm)
 

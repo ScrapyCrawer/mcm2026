@@ -1,18 +1,18 @@
 {
-  "objective": 3000008.3456024146,
-  "feasible": false,
-  "violations": 3,
+  "objective": 6.50718674405354,
+  "feasible": true,
+  "violations": 0,
   "outage_s": 0.0,
-  "transport_sorties": 16,
-  "relay_sorties": 8,
-  "sorties": 24,
-  "makespan_s": 14039.352311686243,
-  "transport_makespan_s": 11121.314614653507,
-  "energy_kwh": 66.67437338932554,
-  "transport_energy_kwh": 63.86714623850134,
-  "relay_energy_kwh": 2.8072271508241937,
-  "timeliness_s": 218.6491238621287,
-  "average_delivery_s": 4562.126562236762,
+  "transport_sorties": 22,
+  "relay_sorties": 4,
+  "sorties": 26,
+  "makespan_s": 9608.612928228831,
+  "transport_makespan_s": 9454.035457131122,
+  "energy_kwh": 74.93948209750094,
+  "transport_energy_kwh": 70.40934223168745,
+  "relay_energy_kwh": 4.5301398658135,
+  "timeliness_s": 49.6638030987697,
+  "average_delivery_s": 3761.062553110384,
   "chosen_sites": [
     "R509",
     "R173",
@@ -26,10 +26,10 @@
   "iterations": 4000,
   "seed": 42,
   "breakdown": {
-    "及时性": 0.06738696487244661,
-    "完成时间": 0.7009356352490548,
-    "能耗": 0.15978324889843765,
-    "架次": 0.07189415098006097
+    "及时性": 0.05452561851439224,
+    "完成时间": 0.6152564660533133,
+    "能耗": 0.23032835861359863,
+    "架次": 0.09988955681869578
   },
-  "warm_start_objective": 3000008.3456024146
+  "warm_start_objective": 7.508221471461629
 }

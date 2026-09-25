@@ -28,6 +28,16 @@ from utils.resource_state import recharge_time
 
 SECONDS_PER_HOUR = 3600.0
 
+# 会话合并阈值（秒）：两段需求的间隔小于它时，中继**留空悬停**并进一次在站服务，
+# 而不是返航再来。物理依据就是"返航 + 周转 + 再去 + 建链"这一趟的成本——间隔比它小，
+# 留空悬停（只耗悬停功率）一定更省。
+MERGE_BRIDGE_S = 1800.0
+
+# 实测该阈值很关键：取 300 s 时同站需求被拆成多次往返（每趟飞 600 s 只为服务 300 s），
+# 两架机被同一座站占死、别的站干等上千秒，违约 4 项、总推迟 8864 s；取 1800 s 后
+# 合并成连续悬停，违约 0、总推迟 0、完工 8998 s（问题二基准 8843 s）。
+MERGE_BRIDGE_S_MIN = 0.0
+
 
 # ---------------------------------------------------------------- 几何与能耗
 
@@ -103,6 +113,17 @@ def relay_leg_energy(relay: dict[str, Any], geometry: dict[str, float]
                 + _climb_energy(relay, climb))
 
     return (one_way(geometry["climb_out_m"]), one_way(geometry["climb_back_m"]))
+
+
+def _merge_spans(spans: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """把重叠或相接的区间并成互不相交的区间，按起点升序返回。"""
+    merged: list[tuple[float, float]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1] + 1e-9:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def hover_energy(relay: dict[str, Any], hover_s: float, comm_s: float) -> float:
@@ -184,6 +205,10 @@ class RelayState:
                      for i in range(1, int(config["count"]) + 1)}
         self.sess: list[dict[str, Any]] = []
         self.last: dict[str, dict[str, Any] | None] = {rid: None for rid in self.r_av}
+        # 各机已承担的架次占用累计（s），只用于**平局判据**：候选机都不忙、到位时刻
+        # 完全相同时，先前按字典序永远选第一台，导致一台被反复占用、另一台闲置（实测
+        # 2 架时 R02 前 2850 s 全程空转、利用率仅 55%，而 R01 已达 95%）。
+        self.load: dict[str, float] = {rid: 0.0 for rid in self.r_av}
         self.flight: dict[str, tuple[float, float]] = {}
         self.energy_leg: dict[str, tuple[float, float]] = {}
         for site in sites:
@@ -196,21 +221,33 @@ class RelayState:
         """单架次可用能量（扣除返航电量下限）。"""
         return self.relay["energy"] * (1.0 - self.relay["soc_min"])
 
-    def session_energy(self, sess: dict[str, Any], t_leave: float) -> float:
-        """某会话延长到 ``t_leave`` 时的总能耗：飞行 + 悬停 + 通信附加。"""
+    def session_energy(self, sess: dict[str, Any], t_leave: float,
+                       comm_s: float | None = None) -> float:
+        """某会话延长到 ``t_leave`` 时的总能耗：飞行 + 悬停 + 通信附加。
+
+        ``comm_s`` 缺省按各需求窗口的**并集**计——通信附加功率是一个物理功率，同一时刻
+        只可能付出一次；窗口重叠时逐个相加会凭空多算能耗。
+        """
         e_go, e_back = self.energy_leg[sess["site_id"]]
         hover_s = t_leave - sess["arrive"]
-        comm_s = self.relay["t_link"] + sum(b - a for a, b in sess["busy"])
+        if comm_s is None:
+            comm_s = (self.relay["t_link"]
+                      + sum(b - a for a, b in _merge_spans(sess["busy"])))
         return e_go + e_back + hover_energy(self.relay, hover_s, comm_s)
 
     def max_service_s(self, site_id: str) -> float:
-        """单架次在能量预算内最多能悬停服务多久。"""
+        """单架次在能量预算内最多能**服务**多久（不含建链）。
+
+        注意会话的悬停时长是「服务时长 + 建链时间」：中继到位后先建链再服务，建链那
+        ``t_link`` 秒一样在悬停耗电。先前只按服务时长分块、没扣建链，实测会让架次能耗
+        超出上限 0.0012 kWh、返航 SOC 掉到 19.96%，刚好卡在 20% 下限之下。
+        """
         e_go, e_back = self.energy_leg[site_id]
         available = self.budget - e_go - e_back
         if available <= 0:
             return 0.0
         per_second = (self.relay["p_hover"] + self.relay["p_comm"]) / SECONDS_PER_HOUR
-        return available / per_second
+        return max(0.0, available / per_second - self.relay["t_link"])
 
     def _commit(self, sess: dict[str, Any], t_leave: float) -> None:
         """写入离站时刻并回写中继机与能源组件的可用时刻。"""
@@ -219,42 +256,49 @@ class RelayState:
         sess["return_soc"] = ((self.relay["energy"] - sess["energy_kwh"])
                               / self.relay["energy"])
         sess["return_s"] = t_leave + self.flight[sess["site_id"]][1]
-        self.r_av[sess["relay"]] = sess["return_s"] + self.relay["t_turn"]
+        # 用 ``max`` 回写可用时刻：一条机/组件的后续架次可能已排得更晚，把它拉早会让
+        # 同一台机被两次占用。向前延伸建链这类"回改历史"的操作尤其需要这条保护。
+        self.r_av[sess["relay"]] = max(self.r_av[sess["relay"]],
+                                       sess["return_s"] + self.relay["t_turn"])
+        # 累计占用用于平局判据：出发到返航的整段（含转场）都算这台机被占住。
+        # ``_commit`` 在新建与延长两条路径上都会被调用，故按**增量**累计，避免重复计数。
+        busy = sess["return_s"] - sess["depart"]
+        self.load[sess["relay"]] = (self.load.get(sess["relay"], 0.0)
+                                    + busy - sess.get("_load_counted", 0.0))
+        sess["_load_counted"] = busy
         charge = recharge_time(sess["return_soc"], self.t_full_charge_s)
         sess["charge_time_s"] = charge
-        self.c_av[sess["comp"]] = sess["return_s"] + charge
+        self.c_av[sess["comp"]] = max(self.c_av[sess["comp"]],
+                                      sess["return_s"] + charge)
 
     def serve(self, site: dict[str, Any], a_start: float, a_end: float,
-              plan_index: int, ref: str = "", commit: bool = True,
-              max_shift_rounds: int = 12) -> tuple[bool, float]:
+              plan_index: int, ref: str = "", commit: bool = True) -> tuple[bool, float]:
         """让该站在 ``[a_start, a_end]`` 有中继在站，返回**需要的运输推迟量**。
 
         **返回 (是否排上, 所需推迟量)**——这两个信息必须分开，不能把"排上了但要推迟
         300 s"和"完全排不上"混为一谈：先前只用"推迟量 > 0"判断未排上，导致大量
         **已经排上、只是需要推迟**的需求被误记成通信中断，中断量被严重高估。
 
-        两个设计要点，都是收敛性的关键：
+        **只做一次试探、一次落子**：把"这一轮需要推迟多少"如实报给上层，由上层整体
+        重解码后再来一轮（材料：规定的重试轮数只是计算停止条件）。
 
-        1. **就地重试**，而不是把"排不上"抛回上层跨轮次重来。抛回去的话，重解码时别的
-           需求会抢走它本该占的机位（失败时不落子），于是它回来又排不上，来回振荡——
-           实测覆盖数在 37/42/43/39/44 之间反复，加到 6 架机也收不敛。
-        2. **单次尝试原子化**：先用 ``commit=False`` 把整个窗口的每一段都试探一遍，
-           全部能排上才统一落子。否则前几段落了子、后续段落失败时状态已被改动，
-           挪窗口重试会**重复占用机位**，资源账目自相矛盾。
+        先前在函数内部做了多轮"挪窗口重试"，那是个陷阱：试探不落子，状态不更新，
+        于是它一边把窗口往后挪、一边对着仍然繁忙的旧状态算推迟，越挪越远——实测在
+        任务刚开始、两架机都空闲的时刻就能算出 9232 s 的推迟量，推迟量在函数内部
+        滚成雪球。跨轮次的重试必须由上层带着**重新解码后的状态**来做。
+
+        单次尝试仍保持原子：先用 ``commit=False`` 把整个窗口的每一段都试探一遍，
+        全部能排上才统一落子，否则挪窗口时会重复占用机位。
 
         需求若超出单架次续航，会按续航切成多段、由后续架次接力。
         """
-        shift = 0.0
-        for _ in range(max_shift_rounds):
-            delay = self._serve_window(site, a_start + shift, a_end + shift,
-                                       plan_index, ref, commit=False)
-            if delay <= 1e-9:
-                if commit:
-                    self._serve_window(site, a_start + shift, a_end + shift,
-                                       plan_index, ref, commit=True)
-                return True, shift
-            shift += delay
-        return False, shift     # 反复挪位仍排不上
+        delay = self._serve_window(site, a_start, a_end, plan_index, ref,
+                                   commit=False)
+        if delay <= 1e-9:
+            if commit:
+                self._serve_window(site, a_start, a_end, plan_index, ref, commit=True)
+            return True, 0.0
+        return False, delay
 
     def _serve_window(self, site: dict[str, Any], a_start: float, a_end: float,
                       plan_index: int, ref: str, commit: bool) -> float:
@@ -280,40 +324,119 @@ class RelayState:
         t_back = self.flight[site_id][1]
         relay = self.relay
 
+        # ---- 0) 需求完整落在某段既有会话之内：计入它，必要时把建链时刻往前挪 ----
+        # 「某站在某区间有没有中继」是纯粹的区间查询，**与次序无关**。先前只有第 1) 步
+        # （延长该机最近一次会话）能接受需求，于是当那台机此后又被排了更晚的架次时，
+        # 落在**较早**会话覆盖之内的需求反而够不着那段会话，被误判为"排不上"、转去新建
+        # 架次——实测 R509 的窗口[2111,2676] 明明整段落在既有会话[784,6564] 之内，
+        # 却被报成需推迟 9107 s，是整个方案推迟量的主要来源。
+        #
+        # 另一种情形是"窗口开始得比建链时刻早几十秒"：会话按**准时到位**建（建链时刻正好
+        # 等于首个需求的开始），于是稍早的需求必然落在建链之前。若那台机在当时本来空闲
+        # （``depart_floor`` 记下了创建时的资源可用时刻），就该把出发与建链整体前挪，
+        # 而不是另起一个架次——实测 R509 窗口[746,832] 只比建链早 38 s，却换来 4233 s 推迟。
+        #
+        # 两种情形都不改变会话的离站时刻，故返航与可用时刻不变，可以安全落子。
+        for sess in self.sess:
+            if sess["site_id"] != site_id:
+                continue
+            if a_end > sess["t_leave"] + 1e-9:
+                continue            # 需要向后延伸 → 交给第 1) 步
+            if a_start >= sess["t_link"] - 1e-9:
+                new_depart, new_link = sess["depart"], sess["t_link"]
+            else:
+                new_depart = max(sess["depart_floor"],
+                                 a_start - t_go - relay["t_link"] - relay["t_prep"])
+                if new_depart >= sess["depart"] - 1e-9:
+                    continue        # 资源当时不可用，挪不动了
+                new_link = new_depart + relay["t_prep"] + t_go + relay["t_link"]
+                if new_link > a_start + 1e-9:
+                    continue        # 即便挪到最早，仍赶不上需求开始
+
+            busy_before = list(sess["busy"])
+            sess["busy"] = busy_before + [(a_start, a_end)]
+            energy = self.session_energy(sess, sess["t_leave"])
+            if energy > self.budget + 1e-9:
+                sess["busy"] = busy_before
+                continue
+            if not commit:
+                sess["busy"] = busy_before
+                return 0.0
+            sess["demands"].append({"plan_index": plan_index, "ref": ref,
+                                    "start_s": a_start, "end_s": a_end})
+            sess["depart"] = new_depart
+            sess["arrive"] = new_depart + relay["t_prep"] + t_go
+            sess["t_link"] = new_link
+            sess["energy_kwh"] = energy
+            sess["return_soc"] = ((self.relay["energy"] - energy)
+                                  / self.relay["energy"])
+            # 返航时刻不变，但返航电量变了，充电时长要跟着重算。用 ``max`` 回写组件的
+            # 可用时刻：该组件后面可能还压着更晚的架次，把可用时刻拉早会放出重复占用的口子。
+            charge = recharge_time(sess["return_soc"], self.t_full_charge_s)
+            sess["charge_time_s"] = charge
+            self.c_av[sess["comp"]] = max(self.c_av[sess["comp"]],
+                                          sess["return_s"] + charge)
+            return 0.0
+
         # ---- 1) 尝试延长已有的同站在站会话 ----
         # 条件：该会话覆盖需求开始；该中继机没有后续承诺；空隙小到留空悬停比返航再来划算。
         for sess in self.sess:
             if sess["site_id"] != site_id or self.last.get(sess["relay"]) is not sess:
                 continue
-            if sess["t_leave"] < a_start - 1e-9:
+            # 按**间隔**判断能否合并，而不是"需求必须在会话结束之前开始"。
+            # 先前写成 ``if sess["t_leave"] < a_start: continue``，恰好把该合并的情形
+            # 全部排除：需求在会话结束**之后**开始（间隔几百到上千秒）时，本该让中继
+            # 留空悬停、把会话延长过去，结果每次都被判为不能合并，于是同一座站反复
+            # 起降往返——实测 4 段会话全在同一座站来回跑，把两架机占死到 3700 s+，
+            # 别的站干等 1000 s。
+            # 会话的有效覆盖区间是 [建链完成, 离站]。需求若**开始于建链完成之前**，
+            # 这个会话根本盖不住它，必须另开会话——先前只判了间隔上界、没有下界，
+            # 于是把更早的需求也吞了进来，造成"通信时长(8751 s) 大于 在站悬停(7500 s)"
+            # 这种自相矛盾，并让能耗悄悄越过组件预算、返航 SOC 掉到下限以下。
+            if a_start < sess["t_link"] - 1e-9:
                 continue
-            bridge = t_back + relay["t_turn"] + relay["t_prep"] + t_go + relay["t_link"]
-            if a_end - sess["t_leave"] > bridge:
-                continue          # 空隙太大，返航再来更省
             new_leave = max(sess["t_leave"], a_end)
+            # **必须先把新窗口并进去再判能耗**：通信附加功率只在实际服务期间计，而这个
+            # 新窗口可能把两段既有窗口"桥"成一段，让并集变长、能耗上升。先前在并入**之前**
+            # 判能耗，于是这次新增的通信时间没进检查、却在 ``_commit`` 落子时进了能耗账，
+            # 实测 Q3R-001 的总能耗悄悄越过 2.56 kWh 的单架次预算（2.56093 kWh），
+            # 返航 SOC 掉到 19.97%，刚好卡在 20% 下限之下。
+            busy_before = list(sess["busy"])
+            sess["busy"] = busy_before + [(a_start, a_end)]
             if self.session_energy(sess, new_leave) > self.budget + 1e-9:
-                continue          # 留空悬停会超预算
+                sess["busy"] = busy_before
+                continue          # 留空悬停或通信附加会超预算
             if commit:
-                sess["busy"].append((a_start, a_end))
                 sess["demands"].append({"plan_index": plan_index, "ref": ref,
                                         "start_s": a_start, "end_s": a_end})
                 self._commit(sess, new_leave)
+            else:
+                sess["busy"] = busy_before
             return 0.0
 
         # ---- 2) 新建会话：选最早能完成建链的（机, 组件）组合 ----
-        # 「准时到位」：出发时刻取 需求开始 − 去程 − 建链 − 准备，避免提前到位空耗。
+        # 「准时到位」：**准备开始时刻**取 需求开始 − 去程 − 建链 − 准备，避免提前到位空耗。
         desired_depart = a_start - t_go - relay["t_link"] - relay["t_prep"]
-        best: tuple[float, str, str, float] | None = None
+        best: tuple[float, float, str, str, float, float] | None = None
         for rid, r_av in self.r_av.items():
-            depart_r = max(desired_depart, r_av + relay["t_prep"])
+            # 资源约束只要求"准备开始时中继机可用"。``r_av`` 已经是「返回 + 周转」，
+            # 而架次周转时间本身包含工位准备（周转 300 s ⊇ 准备 180 s），故**不能再加
+            # 一次准备时间**——先前写成 ``r_av + t_prep`` 是双重计数，会让每个新会话
+            # 凭空推迟 180 s，并顺着"推迟本架次"级联放大（实测在机全空闲、零会话时
+            # 都会报"需等 68 s"）。
+            depart_r = max(desired_depart, r_av)
             for cid, c_av in self.c_av.items():
                 depart = max(depart_r, c_av)
                 link_done = depart + relay["t_prep"] + t_go + relay["t_link"]
-                if best is None or link_done < best[0]:
-                    best = (link_done, rid, cid, depart)
+                if best is None or (link_done, self.load.get(rid, 0.0)) < (best[0], best[1]):
+                    # 第 6 项 ``depart_floor`` 是**资源本身**允许的最早出发时刻（不含
+                    # "准时到位"的推迟）：会话建成后若来了更早的需求，据此判断能否把
+                    # 出发与建链前挪。
+                    best = (link_done, self.load.get(rid, 0.0), rid, cid, depart,
+                            max(r_av, c_av))
         if best is None:
             return a_start + 1.0        # 无任何中继机或组件
-        link_done, rid, cid, depart = best
+        link_done, _, rid, cid, depart, depart_floor = best
         if link_done > a_start + 1e-9:
             return link_done - a_start  # 来不及到位：让上层把运输推迟这么多
         if not commit:
@@ -324,6 +447,7 @@ class RelayState:
             "comp": cid,
             "site_id": site_id,
             "depart": depart,
+            "depart_floor": depart_floor,
             "arrive": depart + relay["t_prep"] + t_go,
             "t_link": link_done,
             "t_leave": a_end,
@@ -357,7 +481,11 @@ class RelayState:
                 charge_time_s=sess["charge_time_s"],
                 charge_end_s=self.c_av[sess["comp"]],
                 hover_energy_kwh=hover,
-                comm_s=self.relay["t_link"] + sum(b - a for a, b in sess["busy"]),
+                # 通信时长按各需求窗口的**并集**计。若不并集而直接相加，重叠的窗口会被
+                # 重复计入，报出"通信时长大于在站悬停"这种物理上不可能的数
+                # （实测 Q3R-001 通信 9775 s > 悬停 7630 s）。
+                comm_s=(self.relay["t_link"]
+                        + sum(b - a for a, b in _merge_spans(sess["busy"]))),
                 demands=sess["demands"],
             ))
         return rows
@@ -383,14 +511,34 @@ def schedule_relays(demands: list[dict[str, Any]], sites: dict[str, dict[str, An
     for repair_round in range(3):
         still: list[dict[str, Any]] = []
         for demand in pending:
-            served, shift = state.serve(sites[demand["site_id"]], demand["start_s"],
+            # 逐座候选站试探（commit=False 不改状态），挑一座能让运输**少等**的。
+            # 这是调度层此前没用上的自由度：某座站忙时换一座能覆盖同一区间的站，
+            # 往往完全不用推迟运输——而推迟正是硬时限违约的唯一来源。
+            candidates = demand.get("site_ids") or [demand["site_id"]]
+            best_site, best_served, best_shift = None, False, float("inf")
+            for site_id in candidates:
+                site = sites.get(site_id)
+                if site is None:
+                    continue
+                probe_served, probe_shift = state.serve(
+                    site, demand["start_s"], demand["end_s"], demand["plan_index"],
+                    ref=demand.get("ref", ""), commit=False)
+                if probe_served and probe_shift < best_shift:
+                    best_site, best_served, best_shift = site, True, probe_shift
+            if best_site is None:
+                best_site = sites[demand["site_id"]]
+            served, shift = state.serve(best_site, demand["start_s"],
                                         demand["end_s"], demand["plan_index"],
                                         ref=demand.get("ref", ""), commit=True)
-            if served:
-                # 排上了：把所需推迟量回灌给该运输架次，需求本身不算中断
+            # 无论排上与否，都要把所需推迟量回灌给该运输架次：
+            # 排上了 → 那是为了保障必须推迟的量；
+            # 排不上 → 更要如实回灌，上层据此把架次整体后移、带着**重新解码后的状态**
+            #          再来一轮（"中继准入、运输滞后"）。先前只对"排上"的情况回灌，
+            #          排不上的需求等于告诉上层"不用推迟"，上层于是永远重试不到它。
+            if shift > 1e-9:
                 delays[demand["plan_index"]] = max(
                     delays.get(demand["plan_index"], 0.0), shift)
-            else:
+            if not served:
                 still.append(demand)
         pending = still
         if not pending:

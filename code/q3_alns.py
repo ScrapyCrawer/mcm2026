@@ -37,13 +37,19 @@ from q2_alns import (
     _destroy_sorties,
     _repair_greedy_boxes,
     _strip_empty_plans,
+    initial_solution,
 )
 from q2_data import load_problem_data
 from q3_evaluator import contribution_breakdown, evaluate, search_score
 from utils.helpers import TABLES
 
-LOG_COLUMNS = ["迭代", "当前目标", "历史最优", "是否接受", "算子",
-               "架次数", "中继架次", "完工时间_s", "总能耗_kWh", "中断时长_s"]
+# 日志列与问题二图 2-4 的口径对齐：都要能画"收敛过程 + 算子权重自适应 + 各指标演化"
+LOG_COLUMNS = ["迭代", "温度", "当前目标", "历史最优", "是否接受", "算子", "可行",
+               "当前_及时性_s", "当前_完工时间_s", "当前_总能耗_kWh", "当前_架次数",
+               "当前_中继架次", "当前_中断时长_s",
+               "最优_及时性_s", "最优_完工时间_s", "最优_总能耗_kWh", "最优_架次数",
+               "权重_随机移除", "权重_服务区移除", "权重_整架次移除",
+               "权重_错开架次", "权重_紧急救援"]
 
 
 def load_warm_start(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -95,14 +101,94 @@ def _shift_sortie(plan: dict[str, Any], rng: random.Random,
         plan["min_start"] = max(0.0, current - step)
 
 
+def _rescue_urgent(solution: list[dict[str, Any]], data: dict[str, Any],
+                   table: dict[str, Any], relay_params: dict[str, Any]
+                   ) -> list[dict[str, Any]]:
+    """把**联合解码下**超时的首批/医疗货箱，挪到更早且顺路访问同一服务区的架次上。
+
+    为什么需要它：问题三的硬时限违约全部来自"为等中继而推迟运输"，而问题二自带的紧急
+    修复算子用问题二的解码器判超时，看不到这种推迟，于是打不到要害。
+
+    做法刻意**最小化**：不新建架次、不动任何架次的 ``min_start``，只把超时货箱从原架次
+    摘出来、塞进一个已经访问同一服务区且还有余量的更早架次。上次我写成"新建架次放在解
+    最前 + 清掉所有推迟"，把违约从 3 项推到了 9 项——扰动越大越糟。
+    """
+    from q3_decoder import joint_decode  # noqa: PLC0415
+    from q2_alns import _standalone_route_is_usable  # noqa: PLC0415
+
+    decoded = joint_decode(solution, data, table, relay_params)
+    violating: dict[str, str] = {}
+    for row in decoded["deliveries"]:
+        late_first = (row["is_first"] and row["t_first"] is not None
+                      and row["delivery_time_s"] > row["t_first"] + 1e-9)
+        late_medical = (row["type"] == "医疗物资" and row["t_expect"] is not None
+                        and row["delivery_time_s"] > row["t_expect"] + 1e-9)
+        if late_first or late_medical:
+            violating[row["box_id"]] = row["service_id"]
+    if not violating:
+        return copy.deepcopy(solution)
+
+    starts = {item["plan_index"]: item["evaluation"]["start_time_s"]
+              for item in decoded["sorties"]}
+    order = sorted(range(len(solution)), key=lambda i: starts.get(i, 0.0))
+    working = copy.deepcopy(solution)
+    rescued: list[tuple[str, str]] = []
+    for box_id, service_id in violating.items():
+        for position, plan in enumerate(working):
+            boxes = plan["deliveries"].get(service_id)
+            if not boxes:
+                continue
+            moved = None
+            for source in working:
+                for group in source["deliveries"].values():
+                    for box in group:
+                        if box["box_id"] == box_id:
+                            moved = box
+                            break
+                    if moved:
+                        break
+                if moved:
+                    break
+            if moved is None:
+                break
+            trial = copy.deepcopy(plan)
+            trial["deliveries"] = {**plan["deliveries"],
+                                   service_id: [*boxes, moved]}
+            if _standalone_route_is_usable(trial, data):
+                for source in working:
+                    # 用 list(...) 取快照再遍历：下面会在循环里删键，
+                    # 直接迭代 items() 会抛 "dictionary changed size during iteration"
+                    for sid, group in list(source["deliveries"].items()):
+                        kept = [box for box in group if box["box_id"] != box_id]
+                        if len(kept) != len(group):
+                            if kept:
+                                source["deliveries"][sid] = kept
+                            else:
+                                del source["deliveries"][sid]
+                # 用 setdefault：货箱本来就在目标架次里时，上面的删除会把该键一并删掉，
+                # 直接下标访问会 KeyError
+                plan["deliveries"].setdefault(service_id, []).append(moved)
+                rescued.append((box_id, plan.get("min_start", 0.0)))
+                break
+    if not rescued:
+        return copy.deepcopy(solution)
+    return [plan for plan in working if plan["deliveries"]]
+
+
 def _apply_operator(picked: str, solution: list[dict[str, Any]],
-                    data: dict[str, Any], rng: random.Random
+                    data: dict[str, Any], rng: random.Random,
+                    table: dict[str, Any] | None = None,
+                    relay_params: dict[str, Any] | None = None
                     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """按名字施加破坏算子；``delay`` 是问题三新增的时序算子（不破坏货箱）。
 
     接收的参数是**架次列表**（与问题二同构），``delay`` 需要按时间序选一个架次整体
     错开，因此要先按解码后的开始时刻排序——这里复用问题二解码器给出的顺序信息。
     """
+    if picked == "rescue":
+        if table is None or relay_params is None:
+            return copy.deepcopy(solution), []
+        return _rescue_urgent(solution, data, table, relay_params), []
     if picked == "delay":
         if not solution:
             return copy.deepcopy(solution), []
@@ -123,10 +209,19 @@ def _apply_operator(picked: str, solution: list[dict[str, Any]],
 
 
 def run(iterations: int = 4000, seed: int = 42, refinement_iterations: int = 1000,
+        weights: dict[str, float] | None = None,
+        initial: str = "naive",
         verbose: bool = True) -> dict[str, Any]:
     """在通信几何表上搜索联合调度方案。"""
     from q3_comms import build_comm_tables, link_budget
     from q3_data import load_q3_data
+
+    from q3_evaluator import set_weights  # noqa: PLC0415
+
+    # 权重是"偏好"，不是口径；扫描不同偏好时只换权重，物理与判定一概不动
+    active = set_weights(weights)
+    if verbose and weights is not None:
+        print(f"[Q3-ALNS] 本情景权重 {active}", flush=True)
 
     q3 = load_q3_data()
     link, relay_params = q3["link"], q3["relay"]
@@ -137,7 +232,20 @@ def run(iterations: int = 4000, seed: int = 42, refinement_iterations: int = 100
 
 
     rng = random.Random(seed)
-    current = _strip_empty_plans(load_warm_start(data))
+    # 初始解两选一：
+    #   "warm" —— 问题二推荐方案（落盘结果重建）。质量高，但搜索几乎无从改进，
+    #             收敛曲线是一条平线，看不出算法在做什么；
+    #   "naive" —— 问题一风格的单点往返朴素解（逐服务区按最小可行机型装满），
+    #             只保证"货箱装得下"，通信约束完全交给联合评价器。参考实现用的就是它。
+    if initial == "naive":
+        current = _strip_empty_plans(initial_solution(data))
+        if verbose:
+            print("[Q3-ALNS] 初始解 = 朴素解（问题一风格单点架次，仅保证容量可行）",
+                  flush=True)
+    else:
+        current = _strip_empty_plans(load_warm_start(data))
+        if verbose:
+            print("[Q3-ALNS] 初始解 = 问题二推荐方案（热启动）", flush=True)
     current_eval = evaluate(current, data, table, relay_params)
     best, best_eval = copy.deepcopy(current), current_eval
     if verbose:
@@ -153,13 +261,15 @@ def run(iterations: int = 4000, seed: int = 42, refinement_iterations: int = 100
     # 注意：曾经加过一个"用联合解码判超时、把关键货箱挪到最前"的紧急修复算子，
     # 实测反而把违约从 3 项推到 9 项——它把新架次插到解的最前并强行清掉整架次的推迟，
     # 打乱了已经排好的时序。故不纳入算子集；若要启用需先做逐架次的推迟调整。
-    operators = ["random_box", "service", "sortie", "delay"]
+    # rescue 是问题三特有的"紧急货箱救援"算子：把联合解码下超时的首批/医疗货箱
+    # 挪到更早且顺路访问同一服务区的架次上。权重与其它算子同起同落，不做特殊加权。
+    operators = ["random_box", "service", "sortie", "delay", "rescue"]
     weights = {name: 1.0 for name in operators}
     temperature = max(0.05, min(current_eval["objective"] * 0.05, 10.0))
     update_interval = max(1, min(100, iterations // 10))
     scores: dict[str, list[float]] = {name: [] for name in operators}
     log_rows: list[dict[str, Any]] = []
-    report_every = max(1, iterations // 20)
+    report_every = max(1, iterations // 200)   # 收敛曲线需要足够的分辨率
     if verbose:
         print(f"[Q3-ALNS] 开始搜索：{iterations} 次迭代 + {refinement_iterations} 次精修，"
               f"种子={seed}；每 {report_every} 次迭代报告一次进度", flush=True)
@@ -167,7 +277,8 @@ def run(iterations: int = 4000, seed: int = 42, refinement_iterations: int = 100
 
     for iteration in range(1, iterations + 1):
         picked = rng.choices(operators, weights=[weights[name] for name in operators])[0]
-        candidate, removed = _apply_operator(picked, current, data, rng)
+        candidate, removed = _apply_operator(picked, current, data, rng, table,
+                                             relay_params)
         candidate = _repair_greedy_boxes(candidate, removed, data, rng)
 
         candidate_eval = evaluate(candidate, data, table, relay_params)
@@ -199,15 +310,27 @@ def run(iterations: int = 4000, seed: int = 42, refinement_iterations: int = 100
         if iteration % report_every == 0 or iteration == iterations:
             log_rows.append({
                 "迭代": iteration,
+                "温度": temperature,
                 "当前目标": current_eval["objective"],
                 "历史最优": best_eval["objective"],
                 "是否接受": accepted,
                 "算子": picked,
-                "架次数": current_eval["transport_sorties"],
-                "中继架次": current_eval["relay_sorties"],
-                "完工时间_s": current_eval["makespan_s"],
-                "总能耗_kWh": current_eval["energy_kwh"],
-                "中断时长_s": current_eval["outage_s"],
+                "可行": current_eval["feasible"],
+                "当前_及时性_s": current_eval["timeliness_s"],
+                "当前_完工时间_s": current_eval["makespan_s"],
+                "当前_总能耗_kWh": current_eval["energy_kwh"],
+                "当前_架次数": current_eval["transport_sorties"],
+                "当前_中继架次": current_eval["relay_sorties"],
+                "当前_中断时长_s": current_eval["outage_s"],
+                "最优_及时性_s": best_eval["timeliness_s"],
+                "最优_完工时间_s": best_eval["makespan_s"],
+                "最优_总能耗_kWh": best_eval["energy_kwh"],
+                "最优_架次数": best_eval["transport_sorties"],
+                "权重_随机移除": weights["random_box"],
+                "权重_服务区移除": weights["service"],
+                "权重_整架次移除": weights["sortie"],
+                "权重_错开架次": weights["delay"],
+                "权重_紧急救援": weights["rescue"],
             })
             if verbose:
                 elapsed = time.perf_counter() - search_started
@@ -228,10 +351,14 @@ def run(iterations: int = 4000, seed: int = 42, refinement_iterations: int = 100
               f"每 {report_every} 次报告一次", flush=True)
     for step in range(1, refinement_iterations + 1):
         picked = rng.choices(operators, weights=[weights[name] for name in operators])[0]
-        candidate, removed = _apply_operator(picked, best, data, rng)
+        candidate, removed = _apply_operator(picked, best, data, rng, table,
+                                             relay_params)
         candidate = _repair_greedy_boxes(candidate, removed, data, rng)
         candidate_eval = evaluate(candidate, data, table, relay_params)
-        if search_score(candidate_eval) < search_score(best_eval):
+        # 收尾精修是贪心下降，按**原始目标**接受，不能用带探索奖励的 search_score：
+        # 后者为了鼓励多点架次会额外减 0.5/个，精修顺着它走会把目标值越修越差
+        # （实测 6.2929 被"修"成 6.6508）。探索奖励只在主循环的退火接受准则里用。
+        if candidate_eval["objective"] < best_eval["objective"]:
             best, best_eval = candidate, candidate_eval
         if verbose and (step % report_every == 0 or step == refinement_iterations):
             elapsed = time.perf_counter() - started
@@ -244,6 +371,23 @@ def run(iterations: int = 4000, seed: int = 42, refinement_iterations: int = 100
         print(f"[Q3-ALNS] 精修 {refinement_iterations} 次，用时 "
               f"{time.perf_counter() - started:.1f} s，"
               f"最终目标={best_eval['objective']:.4f} 可行={best_eval['feasible']}")
+
+    # ---- 多起点收口：把问题二推荐方案也评一遍，取"可行且更优"者 ----
+    # 两个起点各有所长：朴素解起点的搜索轨迹可观察（收敛曲线会下降），且常找到更省能耗
+    # 的方案；热启动方案质量高、通常直接可行。只取一个起点会白丢另一边的优点。
+    warm_plans = _strip_empty_plans(load_warm_start(data))
+    warm_eval = evaluate(warm_plans, data, table, relay_params)
+
+    def rank(item: dict[str, Any]) -> tuple:
+        return (item["violations"], item["outage_s"], item["objective"])
+
+    if initial == "naive" and rank(warm_eval) < rank(best_eval):
+        if verbose:
+            print(f"[Q3-ALNS] 多起点：问题二方案更优"
+                  f"（违约 {warm_eval['violations']}/{best_eval['violations']}，"
+                  f"目标 {warm_eval['objective']:.4f}/{best_eval['objective']:.4f}），"
+                  f"采用问题二方案", flush=True)
+        best, best_eval = warm_plans, warm_eval
 
     return {
         "plans": best,
@@ -258,6 +402,9 @@ def run(iterations: int = 4000, seed: int = 42, refinement_iterations: int = 100
         "iterations": iterations,
         "seed": seed,
         "breakdown": contribution_breakdown(best_eval),
+        "weights": active,
+        "initial": initial,
+        "warm_plan_eval": warm_eval,
     }
 
 

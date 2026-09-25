@@ -447,12 +447,16 @@ def leg_runs(node_a: dict[str, Any], node_b: dict[str, Any],
              stations: list[dict[str, Any]], link: dict[str, Any],
              budget: dict[str, float], origin: dict[str, Any],
              hand_station: dict[str, int] | None = None,
-             los_step_m: float = LOS_STEP_M
-             ) -> tuple[list[list[Any]], bool, int]:
+             los_step_m: float = LOS_STEP_M, max_options: int = 6
+             ) -> tuple[list[list[Any]], bool, int, dict[tuple[int, int], list[int]]]:
     """逐采样点判定保障来源，压缩成「连续同源区间」，即大佬的精确复核那一步。
 
-    返回 (区间列表, 该航段是否通信可行, 采样点总数)。区间形如 ``[起下标, 止下标, 来源]``，
-    来源为 -1 表示该段直连 G01、否则是选中站的序号。
+    返回 (区间列表, 该航段是否通信可行, 采样点总数, 各中继区间的候选站集合)。
+
+    区间形如 ``[起下标, 止下标, 来源]``，来源为 -1 表示该段直连 G01、否则是选中站序号。
+    第四个返回值 ``{(起下标, 止下标): [站序号, ...]}`` 给出**该区间可由哪些站整段保障**：
+    这是调度层还没用上的自由度——某座站忙时，换一座能覆盖同一区间的站就不必让运输等。
+    每段最多保留 ``max_options`` 座（按裕量取前几座即可，全留会让调度层的试探变慢）。
 
     **覆盖单位是采样点而不是整条航段**：一条航段的前半段可能直连、中段由 1 号站保障、
     后半段交给 2 号站——这正是大佬做法与我先前实现的根本差别。先前的"一座站必须整段
@@ -517,12 +521,19 @@ def leg_runs(node_a: dict[str, Any], node_b: dict[str, Any],
 
     feasible = bool(np.all(source != -2))
     runs: list[list[Any]] = []
+    options: dict[tuple[int, int], list[int]] = {}
     start = 0
     for index in range(1, total + 1):
         if index == total or source[index] != source[start]:
             runs.append([start, index - 1, int(source[start])])
+            # 哪些站能覆盖本区间的**每一个**采样点，才有资格当替代站
+            if source[start] >= 0 and len(stations) > 1:
+                segment = relay_ok[start:index]
+                covering = np.flatnonzero(segment.all(axis=0))
+                if len(covering) > 1:
+                    options[(start, index - 1)] = [int(i) for i in covering[:max_options]]
             start = index
-    return runs, feasible, total
+    return runs, feasible, total, options
 
 
 _WAYPOINT_TIME_CACHE: dict[tuple, np.ndarray] = {}
@@ -819,10 +830,12 @@ def build_comm_tables(nodes: dict[str, dict[str, Any]], link: dict[str, Any],
     leg_blind: dict[str, list] = {}
     direct_keys: list[str] = []
     infeasible: list[str] = []
+    leg_options: dict[str, dict[str, list[int]]] = {}
     for index, (a, b) in enumerate(pairs, start=1):
-        runs, feasible, _ = leg_runs(nodes[a], nodes[b], stations, link, budget,
-                                    origin, hand_station=hand_station,
-                                    los_step_m=los_step_m)
+        runs, feasible, _, options = leg_runs(nodes[a], nodes[b], stations, link,
+                                              budget, origin,
+                                              hand_station=hand_station,
+                                              los_step_m=los_step_m)
         key = _leg_key(a, b)
         if not feasible:
             infeasible.append(key)
@@ -831,6 +844,8 @@ def build_comm_tables(nodes: dict[str, dict[str, Any]], link: dict[str, Any],
         blind_runs = [[i0, i1, src] for i0, i1, src in runs if src >= 0]
         if blind_runs:
             leg_blind[key] = blind_runs
+            leg_options[key] = {f"{i0}_{i1}": cand
+                                for (i0, i1), cand in options.items()}
         else:
             direct_keys.append(key)
         if verbose and index % 40 == 0:
@@ -853,6 +868,8 @@ def build_comm_tables(nodes: dict[str, dict[str, Any]], link: dict[str, Any],
         "direct_legs": sorted(direct_keys),
         "leg_runs": leg_runs_map,
         "leg_blind": leg_blind,
+        # 每个中继区间的**候选保障站集合**：调度层据此在某座站忙时换站，避免让运输干等
+        "leg_options": leg_options,
         "infeasible_legs": sorted(infeasible),
     }
     COMM_TABLE_PATH.write_text(json.dumps(table, ensure_ascii=False),
