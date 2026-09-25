@@ -760,14 +760,29 @@ def _log_columns(log: pd.DataFrame) -> dict[str, str]:
     """
     names = {
         "iteration": ("iteration", "迭代"),
-        "makespan": ("current_makespan_s", "完工时间_s", "best_makespan_s"),
-        "energy": ("current_energy_kwh", "总能耗_kWh", "best_energy_kwh"),
-        "timeliness": ("current_timeliness_s", "加权迟到时间_s", "best_timeliness_s"),
-        "outage": ("中断时长_s",),
-        "sorties": ("current_sorties", "架次数", "best_sorties"),
-        "relay_sorties": ("中继架次",),
-        "accepted": ("accepted", "是否接受"),
-        "feasible": ("feasible", "可行"),
+        # 问题三日志用的是「当前_*」「最优_*」前缀列，必须写全名——先前只写了
+        # 「完工时间_s」，而日志里的列叫「当前_完工时间_s」，精确匹配不上，
+        # 于是四指标列全部定位失败（返回空串），可行解云根本画不出来。
+        "makespan": ("当前_完工时间_s", "current_makespan_s", "完工时间_s",
+                     "最优_完工时间_s", "best_makespan_s"),
+        "energy": ("当前_总能耗_kWh", "current_energy_kwh", "总能耗_kWh",
+                   "最优_总能耗_kWh", "best_energy_kwh"),
+        "timeliness": ("当前_及时性_s", "current_timeliness_s", "加权迟到时间_s",
+                       "最优_及时性_s", "best_timeliness_s"),
+        "outage": ("当前_中断时长_s", "中断时长_s"),
+        "sorties": ("当前_架次数", "current_sorties", "架次数",
+                    "最优_架次数", "best_sorties"),
+        "relay_sorties": ("当前_中继架次", "中继架次"),
+        "accepted": ("是否接受", "accepted"),
+        "feasible": ("可行", "feasible"),
+        # 每一轮真正评估过的**候选解**：可行解云要的是"搜索到达过哪些解"，而不是
+        # "当前解走过哪里"——后者被拒绝的迭代不更新，云会塌成几个点。
+        "cand_makespan": ("候选_完工时间_s",),
+        "cand_energy": ("候选_总能耗_kWh",),
+        "cand_timeliness": ("候选_及时性_s",),
+        "cand_sorties": ("候选_架次数",),
+        "cand_relay_sorties": ("候选_中继架次",),
+        "cand_feasible": ("候选_可行",),
     }
     return {key: next((name for name in options if name in log.columns), "")
             for key, options in names.items()}
@@ -802,7 +817,7 @@ def _joint_point(experiment: pd.DataFrame, log: pd.DataFrame) -> dict:
     }
 
 
-def _plot_tradeoff_scenarios(compare: pd.DataFrame) -> None:
+def _plot_tradeoff_scenarios(compare: pd.DataFrame, log: pd.DataFrame) -> None:
     """左：多方案平行坐标；右：可行解云 + 各方案落点。
 
     对应「图 3-7 四指标权衡」。**不同权重下的综合目标值不可横向比较**（尺度是建模选择），
@@ -859,26 +874,86 @@ def _plot_tradeoff_scenarios(compare: pd.DataFrame) -> None:
         ax.spines[spine].set_visible(False)
     _legend(ax, loc="upper center", ncol=2, fontsize=7.5, framealpha=0.92)
 
-    # ---- 右：可行解云 + 方案落点 ----
+    # ---- 右：可行解云 + 四维非支配解 + 方案落点 ----
+    # 只画六个方案点是不够的：题目要的是"各指标之间的权衡关系"，而权衡关系体现在
+    # **搜索可达的解集合**上——方案点只是集合里的几个特例。故先铺解云（取自迭代日志
+    # 中被接受且可行的解），颜色=加权迟到、面积 ∝ 两类架次数，再把各方案点叠上去。
     ax = axes[1]
+    handles: list = []
+    labels: list[str] = []
+    columns = _log_columns(log) if log is not None and len(log) else {}
+    # 优先用候选解列（每轮都被记下），退回当前解列（只在接受时更新，点会很少）
+    prefix = "cand_" if columns.get("cand_makespan") else ""
+    cloud = None
+    if columns.get(prefix + "makespan") and columns.get(prefix + "energy"):
+        cloud = log.copy()
+        if prefix and columns.get("cand_feasible"):
+            cloud = cloud[cloud[columns["cand_feasible"]] == True]  # noqa: E712
+        unique = [columns[key] for key in (prefix + "makespan", prefix + "energy",
+                                           prefix + "timeliness",
+                                           prefix + "sorties") if columns.get(key)]
+        if unique:
+            cloud = cloud.drop_duplicates(subset=unique)
+
+    def field(key: str) -> str:
+        """取解云用的列名：候选解优先，没有则用当前解。"""
+        return columns.get(prefix + key) or columns.get(key, "")
+
+    if cloud is not None and len(cloud):
+        metrics = [field(key) for key in ("timeliness", "makespan", "energy",
+                                          "sorties") if field(key)]
+        values = cloud[metrics].astype(float).to_numpy()
+        # 四项指标都是"越小越优"，故非支配 = 不存在另一解四项都不差且至少一项更小
+        dominated = np.zeros(len(values), dtype=bool)
+        for index in range(len(values)):
+            dominated[index] = bool(np.any(
+                np.all(values <= values[index], axis=1)
+                & np.any(values < values[index], axis=1)))
+        sizes = cloud[field("sorties")].astype(float)
+        if field("relay_sorties"):
+            sizes = sizes + cloud[field("relay_sorties")].astype(float)
+        scatter = ax.scatter(
+            cloud[field("makespan")].astype(float) / 3600.0,
+            cloud[field("energy")].astype(float),
+            c=(cloud[field("timeliness")].astype(float)
+               if field("timeliness") else None),
+            s=8.0 + 2.2 * sizes, cmap="viridis", alpha=0.45,
+            edgecolors=np.where(dominated, "white", "#111111"),
+            linewidths=np.where(dominated, 0.35, 1.3), zorder=3)
+        fig.colorbar(scatter, ax=ax, fraction=0.035, pad=0.02,
+                     label="加权迟到 / s")
+        handles.append(Line2D([], [], marker="o", linestyle="", markersize=7,
+                              markerfacecolor=PALETTE[2], markeredgecolor="white",
+                              label="搜索到的可行解云（色=加权迟到，面积∝架次）"))
+        handles.append(Line2D([], [], marker="o", linestyle="", markersize=7,
+                              markerfacecolor=PALETTE[2], markeredgecolor="#111111",
+                              markeredgewidth=1.6, label="四维非支配解"))
+
     for _, row in frame.iterrows():
         is_base = "问题二基准" in str(row["方案"])
         ax.scatter(float(row["_makespan_h"]), float(row["总能耗_kWh"]),
-                   s=40.0 + 14.0 * float(row["两类架次数"]),
+                   s=48.0 + 16.0 * float(row["两类架次数"]),
                    color=PALETTE[0] if is_base else PALETTE[7],
-                   marker="s" if is_base else "D", alpha=0.9,
+                   marker="s" if is_base else "D", alpha=0.92,
                    edgecolors=INK["primary"], linewidths=1.0, zorder=5)
         ax.annotate(str(row["方案"]),
                     (float(row["_makespan_h"]), float(row["总能耗_kWh"])),
-                    textcoords="offset points", xytext=(8, 6), fontsize=8,
+                    textcoords="offset points", xytext=(9, 7), fontsize=8,
                     color=INK["primary"], zorder=6,
                     bbox={"facecolor": "white", "alpha": 0.8,
                           "edgecolor": "none", "pad": 1.2})
+    handles.append(Line2D([], [], marker="D", linestyle="", markersize=8,
+                          color=PALETTE[7], markeredgecolor=INK["primary"],
+                          label="各权重方案落点"))
+    handles.append(Line2D([], [], marker="s", linestyle="", markersize=8,
+                          color=PALETTE[0], markeredgecolor=INK["primary"],
+                          label="问题二基准（无中继）"))
     ax.set_xlabel("联合完成时间 / h")
     ax.set_ylabel("总能耗 / kWh")
-    ax.set_title("各方案在『时间—能耗』平面的位置（点面积 ∝ 两类架次数）",
+    ax.set_title("可行解云、四维非支配解与各方案落点（点面积 ∝ 两类架次数）",
                  fontsize=10)
-    _legend(ax, loc="best", fontsize=8, framealpha=0.92)
+    _legend(ax, handles, [item.get_label() for item in handles],
+            loc="best", fontsize=7.6, framealpha=0.92)
     save(fig, "3_12", "四指标权衡", formats=("png",))
     plt.close(fig)
 
@@ -1077,7 +1152,7 @@ def _plot_tradeoff(log: pd.DataFrame, experiment: pd.DataFrame) -> None:
     except FileNotFoundError:
         compare = None
     if compare is not None and len(compare) > 1:
-        _plot_tradeoff_scenarios(compare)
+        _plot_tradeoff_scenarios(compare, log)
         return
 
     baseline = _read_csv("q2_experiment_main.csv",

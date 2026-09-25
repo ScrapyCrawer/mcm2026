@@ -45,6 +45,8 @@ from utils.helpers import TABLES
 
 # 日志列与问题二图 2-4 的口径对齐：都要能画"收敛过程 + 算子权重自适应 + 各指标演化"
 LOG_COLUMNS = ["迭代", "温度", "当前目标", "历史最优", "是否接受", "算子", "可行",
+               "候选_可行", "候选_及时性_s", "候选_完工时间_s", "候选_总能耗_kWh",
+               "候选_架次数", "候选_中继架次", "候选_中断时长_s",
                "当前_及时性_s", "当前_完工时间_s", "当前_总能耗_kWh", "当前_架次数",
                "当前_中继架次", "当前_中断时长_s",
                "最优_及时性_s", "最优_完工时间_s", "最优_总能耗_kWh", "最优_架次数",
@@ -307,41 +309,53 @@ def run(iterations: int = 4000, seed: int = 42, refinement_iterations: int = 100
                     average = sum(history) / len(history)
                     weights[name] = max(0.05, 0.5 * weights[name] + 0.5 * average)
 
-        if iteration % report_every == 0 or iteration == iterations:
-            log_rows.append({
-                "迭代": iteration,
-                "温度": temperature,
-                "当前目标": current_eval["objective"],
-                "历史最优": best_eval["objective"],
-                "是否接受": accepted,
-                "算子": picked,
-                "可行": current_eval["feasible"],
-                "当前_及时性_s": current_eval["timeliness_s"],
-                "当前_完工时间_s": current_eval["makespan_s"],
-                "当前_总能耗_kWh": current_eval["energy_kwh"],
-                "当前_架次数": current_eval["transport_sorties"],
-                "当前_中继架次": current_eval["relay_sorties"],
-                "当前_中断时长_s": current_eval["outage_s"],
-                "最优_及时性_s": best_eval["timeliness_s"],
-                "最优_完工时间_s": best_eval["makespan_s"],
-                "最优_总能耗_kWh": best_eval["energy_kwh"],
-                "最优_架次数": best_eval["transport_sorties"],
-                "权重_随机移除": weights["random_box"],
-                "权重_服务区移除": weights["service"],
-                "权重_整架次移除": weights["sortie"],
-                "权重_错开架次": weights["delay"],
-                "权重_紧急救援": weights["rescue"],
-            })
-            if verbose:
-                elapsed = time.perf_counter() - search_started
-                eta = elapsed / iteration * (iterations - iteration)
-                print(f"[Q3-ALNS] 迭代 {iteration}/{iterations}"
-                      f"（{iteration / iterations * 100:3.0f}%）"
-                      f" 已用 {elapsed:5.0f} s 预计剩余 {eta:5.0f} s"
-                      f" | 最优={best_eval['objective']:.4f}"
-                      f" 可行={best_eval['feasible']}"
-                      f" 中断={best_eval['outage_s']:.0f} s"
-                      f" 违约={best_eval['violations']}", flush=True)
+        # **每轮都记**（不再按 report_every 抽样）：可行解云要的是"搜索到达过哪些解"，
+        # 抽样会把 4000 个候选解压成 200 个，云稀疏得看不出权衡前沿的形状。
+        log_rows.append({
+            "迭代": iteration,
+            "温度": temperature,
+            "当前目标": current_eval["objective"],
+            "历史最优": best_eval["objective"],
+            "是否接受": accepted,
+            "算子": picked,
+            "可行": current_eval["feasible"],
+            # **候选解**的指标单列：``当前_*`` 只在解被接受时才变，被拒绝的迭代
+            # 记的是上一版当前解——于是"搜索评估过哪些解"完全没落盘，图 3-12 的
+            # 可行解云无从画起（实测 4000 次迭代去重后只剩 5 个点）。把每一轮真正
+            # 评估过的候选解记下来，云才是云。
+            "候选_可行": candidate_eval["feasible"],
+            "候选_及时性_s": candidate_eval["timeliness_s"],
+            "候选_完工时间_s": candidate_eval["makespan_s"],
+            "候选_总能耗_kWh": candidate_eval["energy_kwh"],
+            "候选_架次数": candidate_eval["transport_sorties"],
+            "候选_中继架次": candidate_eval["relay_sorties"],
+            "候选_中断时长_s": candidate_eval["outage_s"],
+            "当前_及时性_s": current_eval["timeliness_s"],
+            "当前_完工时间_s": current_eval["makespan_s"],
+            "当前_总能耗_kWh": current_eval["energy_kwh"],
+            "当前_架次数": current_eval["transport_sorties"],
+            "当前_中继架次": current_eval["relay_sorties"],
+            "当前_中断时长_s": current_eval["outage_s"],
+            "最优_及时性_s": best_eval["timeliness_s"],
+            "最优_完工时间_s": best_eval["makespan_s"],
+            "最优_总能耗_kWh": best_eval["energy_kwh"],
+            "最优_架次数": best_eval["transport_sorties"],
+            "权重_随机移除": weights["random_box"],
+            "权重_服务区移除": weights["service"],
+            "权重_整架次移除": weights["sortie"],
+            "权重_错开架次": weights["delay"],
+            "权重_紧急救援": weights["rescue"],
+        })
+        if verbose:
+            elapsed = time.perf_counter() - search_started
+            eta = elapsed / iteration * (iterations - iteration)
+            print(f"[Q3-ALNS] 迭代 {iteration}/{iterations}"
+                  f"（{iteration / iterations * 100:3.0f}%）"
+                  f" 已用 {elapsed:5.0f} s 预计剩余 {eta:5.0f} s"
+                  f" | 最优={best_eval['objective']:.4f}"
+                  f" 可行={best_eval['feasible']}"
+                  f" 中断={best_eval['outage_s']:.0f} s"
+                  f" 违约={best_eval['violations']}", flush=True)
 
     # 收尾精修：只接受能改善联合目标的邻域移动（这里用与搜索相同的算子做贪心下降）
     started = time.perf_counter()
