@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -23,7 +24,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib.lines import Line2D
-from matplotlib.patches import Polygon, Rectangle
+from matplotlib.patches import Patch, Polygon, Rectangle
 
 CODE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CODE_DIR.parent
@@ -617,70 +618,97 @@ def plot_peak(tables) -> None:
 # ---------------------------------------------------------------- 图 4-7
 
 
-def _type_color(resource_id: str) -> str:
-    # 编号格式 "G1-A01"，机型字母在组前缀之后
-    head = resource_id.split("-")[-1][0]
-    return {"A": PALETTE[0], "B": PALETTE[1], "C": PALETTE[2],
-            "R": PALETTE[6]}.get(head, INK["muted"])
-
-
 def _lane_key(resource_id: str):
-    """泳道排序键：先按组号、再按机型 A→B→C→R、最后按编号。"""
-    import re
-    match = re.match(r"G(\d+)-([ABCR])(\d+)", str(resource_id))
+    """泳道排序键：组号 → 机型 → 机体/能源 → 编号。
+
+    机体编号形如 ``G1-A01``，能源编号形如 ``G1-AB01``（多一个 B/C 字母），
+    因此用可选分组把两者区分开，保证同一机型的机体与其电池相邻排列。
+    """
+    match = re.match(r"G(\d+)-([ABCR])([BC]?)(\d+)", str(resource_id))
     if not match:
-        return (99, 9, 0)
-    return (int(match.group(1)), "ABCR".index(match.group(2)), int(match.group(3)))
+        return (99, 9, 9, 0)
+    return (int(match.group(1)), "ABCR".index(match.group(2)),
+            0 if not match.group(3) else 1, int(match.group(4)))
+
+
+def _lighten(color: str, factor: float = 0.55):
+    """把颜色朝白色混合，用于区分「机体」与「配套能源」（能源用浅色）。"""
+    from matplotlib.colors import to_rgb
+    r, g, b = to_rgb(color)
+    return (r + (1 - r) * factor, g + (1 - g) * factor, b + (1 - b) * factor)
 
 
 def plot_gantt(tables) -> None:
-    """分组独立执行甘特图：泳道 = 每组需配置的设备，方块 = 该设备承担的任务。
+    """分组独立执行甘特图：泳道 = 每组需配置的**四类设备**。
 
-    风格沿用问题三的联合调度甘特图：泳道按「组号—机型—编号」自然排序，方块内标注
-    架次编号，组与组之间用虚线分隔。泳道条数即该方案要配置的设备总数。
+    机体（运输无人机、中继无人机）用实心色块；其配套的能源资源（共享电池、中继能源
+    组件）用同机型的**浅色**块，且占用区间右端延长到**充满电为止**——充电期间不可复用，
+    这正是电池需求不能等同于"同时飞行架数"的原因，也是缺口的一大来源。组间虚线分隔。
+
+    泳道条数即该方案要配置的设备总数；空白即"已配置但无任务"的空置时段。
     """
-    fig, axes = plt.subplots(1, 2, figsize=(16.5, 8.8))
+    fig, axes = plt.subplots(1, 2, figsize=(16.5, 11.0))
     for ax, k in zip(axes, (2, 3)):
         frame = tables.get(f"assign{k}A")
         if frame is None:
             continue
-        lanes = sorted(frame["无人机编号"].unique(), key=_lane_key)
-        for lane, resource in enumerate(lanes):
-            block = frame[frame["无人机编号"] == resource]
-            color = _type_color(resource)
-            for _, row in block.iterrows():
-                span = float(row["占用结束_s"]) - float(row["占用开始_s"])
-                ax.barh(lane, span, left=float(row["占用开始_s"]), height=0.66,
-                        color=color, edgecolor="white", lw=0.6, zorder=3)
-                if span > 420:
-                    ax.text(float(row["占用开始_s"]) + span / 2, lane,
-                            str(row["架次编号"]), ha="center", va="center",
-                            fontsize=6.2, color="white", zorder=4)
-        group_of = [_lane_key(r)[0] for r in lanes]
-        for lane in range(1, len(lanes)):
+
+        lanes: dict[str, list[tuple[float, float, str, str, bool]]] = {}
+        for _, row in frame.iterrows():
+            lanes.setdefault(str(row["无人机编号"]), []).append(
+                (float(row["占用开始_s"]), float(row["占用结束_s"]),
+                 str(row["机型"]), str(row["架次编号"]), False))
+            lanes.setdefault(str(row["电池编号"]), []).append(
+                (float(row["占用开始_s"]), float(row["电池充满_s"]),
+                 str(row["机型"]), str(row["架次编号"]), True))
+
+        order = sorted(lanes, key=_lane_key)
+        for lane, resource in enumerate(order):
+            items = lanes[resource]
+            energy = items[0][4]
+            base = {"A": PALETTE[0], "B": PALETTE[1], "C": PALETTE[2],
+                    "R": PALETTE[6]}[items[0][2]]
+            color = _lighten(base) if energy else base
+            for start, end, _, leg, _ in items:
+                span = end - start
+                ax.barh(lane, span, left=start, height=0.68, color=color,
+                        edgecolor="white", lw=0.6, zorder=3)
+                if span > 430:
+                    ax.text(start + span / 2, lane, leg, ha="center", va="center",
+                            fontsize=6.0,
+                            color="#4a4a4a" if energy else "white", zorder=4)
+
+        group_of = [_lane_key(r)[0] for r in order]
+        for lane in range(1, len(order)):
             if group_of[lane] != group_of[lane - 1]:
                 ax.axhline(lane - 0.5, color=INK["axis"], lw=1.3, ls="--", zorder=2)
-        ax.set_yticks(range(len(lanes)))
-        ax.set_yticklabels([str(r) for r in lanes], fontsize=7.2)
+        ax.set_yticks(range(len(order)))
+        ax.set_yticklabels([str(r) for r in order], fontsize=6.6)
         ax.invert_yaxis()
         ax.set_xlabel("时间 (s)")
-        ax.set_title(f"({'ab'[k - 2]}) K = {k} 方案 A：{len(lanes)} 条设备泳道",
+        ax.set_title(f"({'ab'[k - 2]}) K = {k} 方案 A：{len(order)} 条设备泳道",
                      fontsize=10.5)
         ax.grid(axis="x", alpha=0.25)
         ax.set_axisbelow(True)
-    handles = [Line2D([], [], color=PALETTE[0], lw=7, label="A 型运输机"),
-               Line2D([], [], color=PALETTE[1], lw=7, label="B 型运输机"),
-               Line2D([], [], color=PALETTE[2], lw=7, label="C 型运输机"),
-               Line2D([], [], color=PALETTE[6], lw=7, label="中继无人机"),
-               Line2D([], [], color=INK["axis"], lw=1.3, ls="--", label="任务组分隔")]
-    axes[0].legend(handles=handles, fontsize=8, loc="lower right", framealpha=0.92)
-    fig.suptitle("分组独立执行甘特图：泳道 = 每组需配置的设备（方块内为架次编号）",
-                 fontsize=12.5)
+
+    handles = []
+    for type_id, name in (("A", "A 型运输机"), ("B", "B 型运输机"),
+                          ("C", "C 型运输机")):
+        color = {"A": PALETTE[0], "B": PALETTE[1], "C": PALETTE[2]}[type_id]
+        handles.append(Patch(facecolor=color, label=name))
+        handles.append(Patch(facecolor=_lighten(color), label=f"{name[:-1]}共享电池"))
+    handles.append(Patch(facecolor=PALETTE[6], label="中继无人机"))
+    handles.append(Patch(facecolor=_lighten(PALETTE[6]), label="中继能源组件"))
+    handles.append(Line2D([], [], color=INK["axis"], lw=1.3, ls="--",
+                          label="任务组分隔"))
+    axes[0].legend(handles=handles, fontsize=7.4, loc="lower right", ncol=2,
+                   framealpha=0.92)
+    fig.suptitle("分组独立执行甘特图：泳道 = 每组需配置的四类设备"
+                 "（实心 = 机体，浅色 = 配套能源，区间右端含充电）",
+                 fontsize=12)
     fig.tight_layout(rect=(0, 0, 1, 0.95))
     save(fig, "4_7", "分组独立执行甘特图")
     plt.close(fig)
-
-# ---------------------------------------------------------------- 图 4-8
 
 
 def plot_attribution(tables) -> None:
