@@ -65,6 +65,13 @@ RESOURCE_LABEL = {
 # 这是本文的决策选择（题目未指定权重），论文须显式声明。
 GAP_WEIGHT = {"plane": 3, "relay": 3, "batt": 1, "comp": 1}
 
+# 方案 A 的均衡上限。**这条约束是必需的**：不分区（联合执行）的缺口为 0，比任何分区
+# 都省，所以"最小化缺口"在"必须分成 K 组"的约束下必然趋向"尽量贴近不分区"。实测若不加
+# 限制，K=2 的最优解退化成「14 个服务区 | S011」（工作量 98%/2%）——形式上有两组，实质
+# 上还是一组，回答不了本题"不同任务分区方式对资源配置的影响"。加上 β ≤ 0.10 后，
+# K=2 得 53%/47%、K=3 得 42%/32%/26%，才是名副其实的任务分区。
+BALANCE_CAP = 0.10
+
 
 def _weight_of(key: str) -> int:
     return GAP_WEIGHT[key.split("_")[0]] if "_" in key else GAP_WEIGHT[key]
@@ -377,6 +384,23 @@ def enumerate_partitions(m: int, k: int) -> list[list[list[int]]]:
     return out
 
 
+def pick_endpoints(frame: pd.DataFrame) -> tuple[Any, Any, Any]:
+    """从全部分区里挑出三个代表性方案。
+
+    - **缺口下界**：全枚举中加权缺口最小者。它可能退化成"一个组几乎包揽全部任务"，
+      故仅作参照，用来量化"名义分区"的代价。
+    - **方案 A**：均衡偏差不超过 :data:`BALANCE_CAP` 的前提下缺口最小者，即推荐方案。
+    - **方案 B**：均衡优先端点（先最小化均衡偏差，再最小化缺口）。
+    """
+    gap_bound = frame.sort_values(["加权缺口", "冗余", "均衡偏差"]).iloc[0]
+    feasible = frame[frame["均衡偏差"] <= BALANCE_CAP]
+    if not len(feasible):
+        feasible = frame
+    plan_a = feasible.sort_values(["加权缺口", "冗余", "均衡偏差"]).iloc[0]
+    plan_b = frame.sort_values(["均衡偏差", "加权缺口"]).iloc[0]
+    return gap_bound, plan_a, plan_b
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="问题四：任务分区与资源配置")
     parser.add_argument("--K", type=int, nargs="+", default=[2, 3],
@@ -526,10 +550,12 @@ def main() -> None:
         print(f"\n　K={k}：共 {len(frame)} 种划分", flush=True)
         head = frame.drop(columns=["_groups", "_need", "_gaps"])
         print(head.to_string(index=False, max_colwidth=28), flush=True)
-        best = frame.iloc[0]
-        print(f"　　→ 推荐（加权缺口最小）：{best['划分']}　"
-              f"配置规模 {best['配置规模']}　冗余 {best['冗余']}　"
-              f"加权缺口 {best['加权缺口']}", flush=True)
+        gap_bound, plan_a, plan_b = pick_endpoints(frame)
+        print(f"　　→ 缺口下界（仅作参照）：缺口 {gap_bound['加权缺口']}　"
+              f"份额 {gap_bound['工作量份额']}", flush=True)
+        print(f"　　→ 方案 A（β≤{BALANCE_CAP} 下缺口最小，推荐）：{plan_a['划分']}　"
+              f"规模 {plan_a['配置规模']}　缺口 {plan_a['加权缺口']}　"
+              f"份额 {plan_a['工作量份额']}", flush=True)
 
     # ---------------------------------------------------------- 阶段 4 落盘
     print("\n" + "=" * 64, flush=True)
@@ -562,8 +588,8 @@ def main() -> None:
         written[f"q4_partition_k{k}.csv"] = path
 
         # 两个端点方案各自生成：逐组配置、具体资源分配（题目要求提交）、时序松弛
-        picks = [("A", frame.sort_values(["加权缺口", "冗余", "均衡偏差"]).iloc[0]),
-                 ("B", frame.sort_values(["均衡偏差", "加权缺口"]).iloc[0])]
+        _, plan_a, plan_b = pick_endpoints(frame)
+        picks = [("A", plan_a), ("B", plan_b)]
         for tag, best in picks:
             detail: list[dict[str, Any]] = []
             assign_rows: list[dict[str, Any]] = []
@@ -633,9 +659,8 @@ def main() -> None:
 
     summary = []
     for k, frame in reports.items():
-        best = frame.iloc[0]
-        balanced = frame.sort_values(["均衡偏差", "加权缺口"]).iloc[0]
-        for tag, row in (("缺口最小", best), ("均衡优先", balanced)):
+        gap_bound, plan_a, plan_b = pick_endpoints(frame)
+        for tag, row in (("缺口下界", gap_bound), ("方案A", plan_a), ("方案B", plan_b)):
             summary.append({
                 "任务组数K": k,
                 "口径": tag,

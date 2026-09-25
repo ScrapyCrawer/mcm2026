@@ -39,6 +39,9 @@ def save(fig, number: str, name: str, formats: tuple[str, ...] = ("png",)):
     """问题四只出 PNG（用户口径），不生成 PDF。"""
     return _save(fig, number, name, formats=formats)
 
+
+from q4_run import BALANCE_CAP, pick_endpoints  # noqa: E402
+
 RESOURCE_LABEL = ["运输无人机A", "运输无人机B", "运输无人机C",
                   "共享电池A", "共享电池B", "共享电池C",
                   "中继无人机", "中继能源组件"]
@@ -264,14 +267,16 @@ def plot_panorama(tables) -> None:
         ax.plot(sizes[front][order], betas[front][order], color=INK["primary"],
                 lw=1.4, ls="--", alpha=0.8, zorder=4, label="帕累托前沿")
 
-        best_gap = frame.sort_values(["加权缺口", "冗余", "均衡偏差"]).index[0]
-        best_bal = frame.sort_values(["均衡偏差", "加权缺口"]).index[0]
-        ax.scatter(sizes[best_gap], betas[best_gap], s=170, marker="*",
-                   color="#d1495b", edgecolor="white", lw=1.2, zorder=6,
-                   label="缺口最小（推荐）")
-        ax.scatter(sizes[best_bal], betas[best_bal], s=110, marker="D",
-                   color="#2a78d6", edgecolor="white", lw=1.2, zorder=6,
-                   label="均衡优先")
+        gap_bound, plan_a, plan_b = pick_endpoints(frame)
+        marks = [(gap_bound.name, "缺口下界", "P", "#8a8a8a", 110),
+                 (plan_a.name, "方案 A（推荐）", "*", "#d1495b", 200),
+                 (plan_b.name, "方案 B", "D", "#2a78d6", 110)]
+        for index, label, marker, color, size in marks:
+            ax.scatter(sizes[index], betas[index], s=size, marker=marker,
+                       color=color, edgecolor="white", lw=1.2, zorder=6,
+                       label=label)
+        ax.axhline(BALANCE_CAP, color="#c0392b", lw=1.1, ls=":", alpha=0.8,
+                   label=f"均衡上限 β={BALANCE_CAP:.2f}")
 
         ax.set_xlabel("配置规模（8 类资源数量之和）")
         ax.set_ylabel("工作量均衡偏差 $\\beta$（0 = 完全均分）")
@@ -391,10 +396,9 @@ def plot_recommended(tables) -> None:
     fig, axes = plt.subplots(2, 2, figsize=(15.5, 13.4))
     for row, k in enumerate((2, 3)):
         frame = tables[f"part{k}"]
-        ranked = frame.sort_values(["加权缺口", "冗余", "均衡偏差"])
-        picks = [("方案 A（缺口最小）", ranked.iloc[0]),
-                 ("方案 B（均衡优先）",
-                  frame.sort_values(["均衡偏差", "加权缺口"]).iloc[0])]
+        _, plan_a, plan_b = pick_endpoints(frame)
+        picks = [(f"方案 A（β≤{BALANCE_CAP:.2f} 下缺口最小）", plan_a),
+                 ("方案 B（均衡优先）", plan_b)]
         assign = tables.get(f"assign{k}A")
 
         for col, (tag, record) in enumerate(picks):
@@ -694,9 +698,9 @@ def plot_attribution(tables) -> None:
     picks = [("联合执行", baseline)]
     for k in (2, 3):
         block = main[main["任务组数K"].astype(str) == str(k)]
-        picks.append((f"K={k} 方案A", block.sort_values(["加权缺口", "冗余"]).iloc[0]))
-        picks.append((f"K={k} 方案B",
-                      block.sort_values(["均衡偏差", "加权缺口"]).iloc[0]))
+        _, plan_a, plan_b = pick_endpoints(block.reset_index(drop=True))
+        picks.append((f"K={k} 方案A", plan_a))
+        picks.append((f"K={k} 方案B", plan_b))
 
     fig, axes = plt.subplots(1, 2, figsize=(15.4, 6.0),
                              gridspec_kw={"width_ratios": [1.0, 1.25]})
@@ -816,6 +820,87 @@ def plot_relax(tables) -> None:
     plt.close(fig)
 
 
+def plot_roadmap() -> None:
+    """图 4-0：问题四技术路线总览（仿问题二图 2-0、问题三图 3-0 的框图风格）。
+
+    与前三问最大的结构差别是：**问题四不搜索路线与时刻**。输入是问题三冻结的联合调度
+    方案，输出是"任务怎么分组、每组各配多少资源"。因此流程是一条**单向链**——
+    耦合缩并（决定什么不可拆）→ 分区枚举（决定怎么分）→ 资源核算（决定各配多少）
+    → 评价择优，中间没有任何迭代搜索（对比问题二的 ALNS 与问题三的联合解码）。
+    """
+    fig, ax = plt.subplots(figsize=(11.2, 10.4))
+    ax.set_xlim(0, 11.2)
+    ax.set_ylim(0, 10.4)
+    ax.axis("off")
+
+    ink = "#222222"
+    fill = "#d5e8dc"
+    flow = "#2a8a8a"
+
+    def stage(y, label):
+        ax.add_patch(Rectangle((0.35, y), 10.50, 1.00, facecolor="none",
+                               edgecolor=ink, linewidth=1.4, linestyle=(0, (7, 4))))
+        ax.text(0.58, y + 1.00 - 0.14, label, ha="left", va="top",
+                fontsize=8.6, color=ink, linespacing=1.4)
+
+    def chips(y, items, fontsize=7.4, face=fill):
+        left, right, gap = 2.75, 10.70, 0.10
+        width = (right - left - gap * (len(items) - 1)) / len(items)
+        for index, text in enumerate(items):
+            x = left + index * (width + gap)
+            ax.add_patch(Rectangle((x, y), width, 0.50, facecolor=face,
+                                   edgecolor="none"))
+            ax.text(x + width / 2, y + 0.25, text, ha="center", va="center",
+                    fontsize=fontsize, color=ink, linespacing=1.3)
+
+    def down(y_from, y_to):
+        ax.annotate("", xy=(4.90, y_to), xytext=(4.90, y_from),
+                    arrowprops=dict(arrowstyle="-|>", color=flow,
+                                    linewidth=3.0, mutation_scale=24))
+
+    rows = [
+        ("数据输入\n（问题三冻结方案）",
+         ["运输架次表（22 架次）", "通信保障时间线", "中继站与悬停参数",
+          "四类资源库存"]),
+        ("耦合缩并\n（并查集求闭包）",
+         ["同一架次服务区必须同组", "传递闭包求连通分量", "15 个服务区 → 11 个单元",
+          "校验：0 个架次跨单元"]),
+        ("分区枚举\n（全枚举）",
+         ["K=2：1023 种 / K=3：28501 种", "受限增长串消除组名对称", "全枚举 ⇒ 全局最优",
+          "均衡约束 β ≤ 0.10"]),
+        ("资源核算\n（区间图着色）",
+         ["运输机：区间峰值即最少配置", "电池：区间延至充满时刻", "中继机：复用问题三状态机",
+          "组件：按单架次续航分块"]),
+        ("评价择优\n（四维字典序）",
+         ["配置规模（8 类资源之和）", "冗余（相对联合执行）", "均衡偏差（工作量份额）",
+          "加权缺口（对库存）"]),
+    ]
+
+    y = 9.05
+    for label, items in rows:
+        stage(y, label)
+        chips(y + 0.26, items)
+        down(y, y - 0.30)
+        y -= 1.32
+
+    stage(y, "输出")
+    ax.add_patch(Rectangle((2.75, y + 0.26), 5.45, 0.50,
+                           facecolor="#f6d9a8", edgecolor="none"))
+    ax.text(5.47, y + 0.51, "推荐任务分区：K=2 方案 A（53% / 47%）· 逐组资源配置 · 缺口归因",
+            ha="center", va="center", fontsize=7.6, color=ink)
+    ax.annotate("", xy=(9.20, y + 0.51), xytext=(8.25, y + 0.51),
+                arrowprops=dict(arrowstyle="-|>", color="#5b8c5a",
+                                linewidth=1.8, mutation_scale=16))
+    ax.add_patch(Rectangle((9.25, y + 0.20), 1.40, 0.62, facecolor="none",
+                           edgecolor="#2a7f8f", linewidth=1.4))
+    ax.text(9.95, y + 0.51, "独立复核\n（22 项）", ha="center",
+            va="center", fontsize=7.0, color=ink, linespacing=1.35)
+
+    ax.set_title("问题四技术路线：任务分区与独立执行的资源配置", pad=10, fontsize=13)
+    save(fig, "4_0", "问题四技术路线")
+    plt.close(fig)
+
+
 def main() -> None:
     bootstrap(__file__)
     setup()
@@ -823,6 +908,7 @@ def main() -> None:
     print("=" * 64, flush=True)
     print("问题四出图", flush=True)
     print("=" * 64, flush=True)
+    plot_roadmap()
     plot_units(tables)
     plot_panorama(tables)
     plot_recommended(tables)
