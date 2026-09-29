@@ -1,3 +1,9 @@
+# 本程序及代码是在人工智能工具辅助下完成的。
+# 人工智能工具名称：GitHub Copilot（模型 ChatGPT 5.6 Luna）
+# 开发机构/公司：OpenAI    版本颁布日期：2026-07-09
+# 人工智能工具名称：Claude Code（模型 DeepSeek V4 Flash）
+# 开发机构/公司：深度求索    版本颁布日期：2026-04-24
+
 """问题二数据与资源读取。"""
 
 from __future__ import annotations

@@ -1,3 +1,7 @@
+# 本程序及代码是在人工智能工具辅助下完成的。
+# 人工智能工具名称：GitHub Copilot（模型 ChatGPT 5.6 Luna）
+# 开发机构/公司：OpenAI    版本颁布日期：2026-07-09
+
 """问题一返航安全余量敏感性图。"""
 
 from __future__ import annotations

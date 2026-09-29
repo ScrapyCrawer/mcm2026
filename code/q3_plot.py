@@ -1,3 +1,7 @@
+# 本程序及代码是在人工智能工具辅助下完成的。
+# 人工智能工具名称：Claude Code（模型 DeepSeek V4 Flash）
+# 开发机构/公司：深度求索    版本颁布日期：2026-04-24
+
 """问题三实验结果整理与绘图。
 
 本脚本只负责出图：输入全部来自 ``results/tables/`` 下由问题三求解脚本生成的
@@ -29,7 +33,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib.lines import Line2D
-from matplotlib.patches import Rectangle
+from matplotlib.patches import Polygon, Rectangle
 
 CODE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CODE_DIR.parent
@@ -1928,9 +1932,11 @@ def _plot_roadmap() -> None:
                     fontsize=fontsize, color=ink, linespacing=1.3)
 
     def down(y_from, y_to):
-        ax.annotate("", xy=(4.90, y_to), xytext=(4.90, y_from),
-                    arrowprops=dict(arrowstyle="-|>", color=flow,
-                                    linewidth=3.0, mutation_scale=24))
+        """行间只用一个实心三角表示承接关系，不画箭杆。"""
+        cy = (y_from + y_to) / 2
+        ax.add_patch(Polygon([[4.90 - 0.14, cy + 0.09], [4.90 + 0.14, cy + 0.09],
+                              [4.90, cy - 0.09]], closed=True,
+                             facecolor=flow, edgecolor="none"))
 
     rows = [
         ("数据输入", ["运输机与货箱数据", "中继机参数（附录 2）",

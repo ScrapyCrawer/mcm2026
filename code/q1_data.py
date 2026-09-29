@@ -1,4 +1,8 @@
 # -*- coding: utf-8 -*-
+# 本程序及代码是在人工智能工具辅助下完成的。
+# 人工智能工具名称：GitHub Copilot（模型 ChatGPT 5.6 Luna）
+# 开发机构/公司：OpenAI    版本颁布日期：2026-07-09
+
 """D题 问题一：数据读取与货箱展开"""
 from pathlib import Path
 import pandas as pd

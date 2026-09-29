@@ -1,3 +1,9 @@
+# 本程序及代码是在人工智能工具辅助下完成的。
+# 人工智能工具名称：GitHub Copilot（模型 ChatGPT 5.6 Luna）
+# 开发机构/公司：OpenAI    版本颁布日期：2026-07-09
+# 人工智能工具名称：Claude Code（模型 DeepSeek V4 Flash）
+# 开发机构/公司：深度求索    版本颁布日期：2026-04-24
+
 """问题二实验结果整理与绘图。"""
 
 from __future__ import annotations
@@ -9,7 +15,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib.patches import FancyBboxPatch, FancyArrowPatch, Rectangle
+from matplotlib.patches import FancyBboxPatch, FancyArrowPatch, Polygon, Rectangle
 from matplotlib.lines import Line2D
 from matplotlib.colors import Normalize
 from matplotlib.cm import ScalarMappable
@@ -275,9 +281,11 @@ def _plot_roadmap() -> None:
                     fontsize=fontsize, color=ink)
 
     def down(y_from, y_to):
-        ax.annotate("", xy=(5.15, y_to), xytext=(5.15, y_from),
-                    arrowprops=dict(arrowstyle="-|>", color=flow,
-                                    linewidth=3.0, mutation_scale=24))
+        """行间只用一个实心三角表示承接关系，不画箭杆。"""
+        cy = (y_from + y_to) / 2
+        ax.add_patch(Polygon([[5.15 - 0.14, cy + 0.09], [5.15 + 0.14, cy + 0.09],
+                              [5.15, cy - 0.09]], closed=True,
+                             facecolor=flow, edgecolor="none"))
 
     rows = [
         ("数据输入", ["节点坐标与 30 m DEM", "80 个货箱属性", "3 种机型参数", "8 架无人机 / 14 组电池"]),
@@ -596,8 +604,9 @@ def _plot_tradeoff(log: pd.DataFrame, summary: dict) -> None:
     panels[0].set_title("五个方案平行坐标")
     for position, metric in enumerate(metrics):
         minimum, maximum = scenarios[metric].min(), scenarios[metric].max()
-        panels[0].text(position, 1.08, f"max={maximum:.1f}", ha="center", fontsize=7)
-        panels[0].text(position, -0.13, f"min={minimum:.1f}", ha="center", fontsize=7)
+        # 只标 min：四个指标都是"越低越优"，min 即基准值；归一化后 max 恒为 1.0，
+        # 标出来信息冗余，且放在轴上方会顶到总标题、放在下方又会压到图例。
+        panels[0].text(position, -0.175, f"min={minimum:.1f}", ha="center", fontsize=7)
     panels[0].legend(fontsize=7, loc="lower left", bbox_to_anchor=(0.0, -0.32), ncol=2)
 
     cloud = log[(log["accepted"] == True) & (log["feasible"] == True)].copy()
@@ -618,10 +627,24 @@ def _plot_tradeoff(log: pd.DataFrame, summary: dict) -> None:
                 break
         nondominated.append(not dominated)
     cloud["nondominated"] = nondominated
-    scatter = panels[1].scatter(cloud["current_makespan_s"] / 3600.0, cloud["current_energy_kwh"], c=cloud["current_timeliness_s"], s=cloud["current_sorties"] * 16, cmap="viridis", alpha=0.72, edgecolors=np.where(cloud["nondominated"], "#111111", "white"), linewidths=np.where(cloud["nondominated"], 1.8, 0.5))
+    scatter = panels[1].scatter(cloud["current_makespan_s"] / 3600.0, cloud["current_energy_kwh"], c=cloud["current_timeliness_s"], s=cloud["current_sorties"] * 4, cmap="viridis", alpha=0.72, edgecolors=np.where(cloud["nondominated"], "#111111", "white"), linewidths=np.where(cloud["nondominated"], 1.8, 0.5))
     panels[1].set_xlabel("完成时间 / h")
     panels[1].set_ylabel("总能耗 / kWh")
-    panels[1].set_title("可行解云与四维非支配解")
+    panels[1].set_title("可行解云与四维非支配解（★ 为过滤空架次并精修后的最终方案）", fontsize=10)
+    # 点云是搜索过程留下的可行解，黑边标出其中的四维非支配解；但**初始解与最终推荐
+    # 方案必须单独标出**——否则读者无法从点云里定位"最终采用了哪一个"，右图就只是
+    # 一张没有结论的散点。
+    panels[1].scatter([initial["current_makespan_s"] / 3600.0],
+                      [initial["current_energy_kwh"]], s=190, marker="X",
+                      facecolor="none", edgecolor="#eb6834", linewidths=2.4,
+                      zorder=6, label="Q2-初始解")
+    panels[1].scatter([summary["makespan_s"] / 3600.0],
+                      [summary["energy_kwh"]], s=300, marker="*",
+                      color="#d1495b", edgecolor="white", linewidths=1.4,
+                      zorder=7, label="Q2-推荐方案")
+    panels[1].scatter([], [], s=40, facecolor="white", edgecolor="#111111",
+                      linewidths=1.8, label="四维非支配解")
+    panels[1].legend(fontsize=7.5, loc="upper right", framealpha=0.92)
     fig.colorbar(scatter, ax=panels[1], label="及时性指标 / s")
     fig.suptitle("四指标权衡：方案比较与可达权衡图")
     save(fig, "2_9", "四指标权衡与可达权衡图", formats=("png",))

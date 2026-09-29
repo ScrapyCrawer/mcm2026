@@ -1,3 +1,7 @@
+# 本程序及代码是在人工智能工具辅助下完成的。
+# 人工智能工具名称：Claude Code（模型 DeepSeek V4 Flash）
+# 开发机构/公司：深度求索    版本颁布日期：2026-04-24
+
 """问题四实验结果整理与绘图。
 
 只读 ``results/tables/q4_*.csv`` 与问题三的冻结结果，不重算任何分区或调度。
@@ -882,9 +886,11 @@ def plot_roadmap() -> None:
                     fontsize=fontsize, color=ink, linespacing=1.3)
 
     def down(y_from, y_to):
-        ax.annotate("", xy=(4.90, y_to), xytext=(4.90, y_from),
-                    arrowprops=dict(arrowstyle="-|>", color=flow,
-                                    linewidth=3.0, mutation_scale=24))
+        """行间只用一个实心三角表示承接关系，不画箭杆。"""
+        cy = (y_from + y_to) / 2
+        ax.add_patch(Polygon([[4.90 - 0.14, cy + 0.09], [4.90 + 0.14, cy + 0.09],
+                              [4.90, cy - 0.09]], closed=True,
+                             facecolor=flow, edgecolor="none"))
 
     rows = [
         ("数据输入\n（问题三冻结方案）",
